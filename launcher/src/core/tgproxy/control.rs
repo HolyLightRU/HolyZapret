@@ -8,7 +8,7 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 const KEY: &str = r"Software\HolyZapret";
-const RULE: &str = "HolyZapret Telegram proxy";
+pub const RULE: &str = "HolyZapret Telegram proxy";
 static PROXY: Mutex<Option<Handle>> = Mutex::new(None);
 
 fn firewall(port: Option<u16>) {

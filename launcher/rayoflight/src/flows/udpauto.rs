@@ -14,6 +14,24 @@ const NOISY_WINDOW: Duration = Duration::from_secs(60);
 const NOISY_FLOWS: u32 = 120;
 const NOISY_HOLD: Duration = Duration::from_secs(600);
 const PENDING_PER_APP: usize = 2;
+const TORRENTS: [&str; 12] = [
+    "utorrent.exe",
+    "utorrentie.exe",
+    "bittorrent.exe",
+    "bittorrentie.exe",
+    "qbittorrent.exe",
+    "transmission-qt.exe",
+    "transmission-daemon.exe",
+    "deluge.exe",
+    "deluged.exe",
+    "tixati.exe",
+    "biglybt.exe",
+    "vuze.exe",
+];
+
+pub fn is_torrent(app: Option<&str>) -> bool {
+    app.is_some_and(|a| TORRENTS.iter().any(|t| t.eq_ignore_ascii_case(a)))
+}
 const RANDOM_FAKES: usize = 6;
 const QUIC_FAKES: usize = 6;
 
@@ -88,7 +106,7 @@ impl<A: Clone> Engine<A> {
         let owner = self.udp_owner(u.sport, now);
         let app = owner.as_ref().and_then(|o| o.name.clone());
         let host = udp_key(app.as_deref());
-        let skip = matches!(self.lists.apps.rule(app.as_deref()), AppRule::Skip);
+        let skip = matches!(self.lists.apps.rule(app.as_deref()), AppRule::Skip) || is_torrent(app.as_deref());
         if skip || self.noisy(&host, now) {
             self.uflows.insert(key, UFlow { tech: UDP_ROTATION[0], sent: profiles::GAME_UDP_PACKETS, last: now });
             return Action::Pass;
@@ -102,7 +120,7 @@ impl<A: Clone> Engine<A> {
             if tech != UDP_ROTATION[0] {
                 self.stats.handled += 1;
             }
-            self.upending.insert(key, Pending { host: Some(host), tech, since: now, id, ack0: None, dcid: None, bg: false, node: None, fname: None });
+            self.upending.insert(key, Pending { host: Some(host), tech, since: now, id, ack0: None, dcid: None, bg: false, node: None, fname: None, swap: false, src: Some(u.src) });
         }
         if tech != UDP_ROTATION[0] {
             self.stats.game_udp += 1;
@@ -208,3 +226,16 @@ impl<A: Clone> Engine<A> {
 }
 
 pub type UdpMemory = HashMap<String, Memory>;
+
+#[cfg(test)]
+mod tests {
+    use super::is_torrent;
+
+    #[test]
+    fn torrent_clients_are_never_games() {
+        assert!(is_torrent(Some("uTorrent.exe")));
+        assert!(is_torrent(Some("qbittorrent.exe")));
+        assert!(!is_torrent(Some("warframe.x64.exe")));
+        assert!(!is_torrent(None));
+    }
+}

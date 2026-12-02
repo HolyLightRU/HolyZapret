@@ -1,5 +1,5 @@
 use super::run_hidden;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub const TASK: &str = "HolyZapret Launcher";
 pub const TRAY_ARG: &str = "--tray";
@@ -60,6 +60,24 @@ pub fn enabled() -> bool {
     run_hidden("schtasks", &["/Query", "/TN", TASK]).0
 }
 
+fn command_of(xml: &str) -> Option<PathBuf> {
+    let text = xml.split("<Command>").nth(1)?.split("</Command>").next()?.trim();
+    let text = text.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&amp;", "&");
+    let text = text.trim_matches('"');
+    (!text.is_empty()).then(|| PathBuf::from(text))
+}
+
+pub fn target() -> Option<PathBuf> {
+    let dir = std::env::var_os("SystemRoot").map(PathBuf::from)?;
+    let bytes = std::fs::read(dir.join("System32").join("Tasks").join(TASK)).ok()?;
+    let text = if bytes.starts_with(&[0xFF, 0xFE]) {
+        String::from_utf16_lossy(&bytes[2..].chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect::<Vec<_>>())
+    } else {
+        String::from_utf8_lossy(&bytes).into_owned()
+    };
+    command_of(&text)
+}
+
 pub fn set(on: bool) -> anyhow::Result<()> {
     set_exe(on, &std::env::current_exe()?)
 }
@@ -97,6 +115,8 @@ mod tests {
         let x = task_xml(Path::new(r"C:\A & B\HolyZapret Launcher.exe"), r"PC\user");
         assert!(x.contains(r"<Command>C:\A &amp; B\HolyZapret Launcher.exe</Command>"));
         assert!(x.contains("<Arguments>--tray</Arguments>"));
+        assert_eq!(command_of(&x), Some(PathBuf::from(r"C:\A & B\HolyZapret Launcher.exe")));
+        assert_eq!(command_of("<Task></Task>"), None);
         assert!(x.contains("<ExecutionTimeLimit>PT0S</ExecutionTimeLimit>"));
         assert!(x.contains("<DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>"));
         assert!(x.contains("<RunLevel>HighestAvailable</RunLevel>"));

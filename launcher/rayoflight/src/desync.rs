@@ -50,6 +50,9 @@ pub struct Technique {
     pub pooled: bool,
     pub pause_ms: u16,
     pub rst_first: bool,
+    pub blob: Option<&'static [u8]>,
+    pub multi: bool,
+    pub mid_back: usize,
 }
 
 pub const GENERAL: Technique = Technique {
@@ -73,6 +76,9 @@ pub const GENERAL: Technique = Technique {
     pooled: false,
     pause_ms: 0,
     rst_first: false,
+    blob: None,
+    multi: false,
+    mid_back: 0,
 };
 pub const SNI_VK: Technique = Technique { name: "sni-vk", label: "фейк с именем vk.com", sni: Some("vk.com"), ..GENERAL };
 pub const SNI_FONTS: Technique = Technique { name: "sni-fonts", label: "фейк с именем fonts.google.com", sni: Some("fonts.google.com"), ..GENERAL };
@@ -143,6 +149,22 @@ pub const TECHNIQUES: [Technique; 25] = [
     PAUSE,
     FAKE_RST,
 ];
+pub const YT_WS: Technique =
+    Technique { name: "yt-ws", label: "маленькое окно", fooling: Fooling::Badseq, repeats: (5, 5), blob: Some(&[0; 4]), seqovl: Some(0), disorder: true, midsld: true, multi: true, ..GENERAL };
+pub const YT_WS2: Technique = Technique { name: "yt-ws2", label: "маленькое окно, без фейков", repeats: (0, 0), mid_back: 1, ..YT_WS };
+
+pub fn video(name: &str) -> Option<Technique> {
+    match name {
+        "ws" => Some(YT_WS),
+        "ws2" => Some(YT_WS2),
+        _ => None,
+    }
+}
+
+pub fn is_video(tech: &str) -> bool {
+    tech.starts_with("yt-")
+}
+
 pub const MIN_FAKE_TTL: u8 = 3;
 pub const MAX_FAKE_TTL: u8 = 20;
 
@@ -150,8 +172,24 @@ pub fn fake_ttl(hops: Option<u8>) -> Option<u8> {
     hops.filter(|h| *h > MIN_FAKE_TTL).map(|h| (h - 1).min(MAX_FAKE_TTL))
 }
 
+impl Technique {
+    pub fn by_name(&self) -> bool {
+        !self.whole && !self.multi && (self.midsld || self.split == Split::SniMiddle)
+    }
+
+    pub fn late_cut(&self, hello: &[u8], first_len: usize) -> Option<usize> {
+        let (at, len) = tls::sni_range(hello).filter(|(at, _)| self.by_name() && *at >= first_len)?;
+        let pos = if self.split == Split::SniMiddle { at + len.max(2) / 2 } else { midsld(hello)? };
+        (pos > at && pos < at + len).then_some(pos)
+    }
+}
+
 pub fn technique(name: &str) -> Option<Technique> {
     TECHNIQUES.iter().copied().find(|t| t.name.eq_ignore_ascii_case(name))
+}
+
+pub fn by_name(name: &str) -> Technique {
+    [YT_WS, YT_WS2].into_iter().find(|t| t.name == name).or_else(|| technique(name)).unwrap_or(GENERAL)
 }
 
 #[derive(Clone, Debug)]
@@ -405,6 +443,39 @@ pub fn first_segment_with(
     Some(Out { packets, next_ip_id: ip_id, split_pos: pos, fallback, fakes })
 }
 
+pub fn multi_disorder(orig: &Tcp, data: &[u8], hello: &[u8], tech: &Technique, rnd: &mut dyn FnMut(&mut [u8])) -> Option<Out> {
+    if data.len() <= 1 {
+        return None;
+    }
+    let mut ip_id = first_ip_id(orig, rnd);
+    let mut next_id = || {
+        let id = ip_id;
+        if !orig.v6 {
+            ip_id = next_ip_id(ip_id);
+        }
+        id
+    };
+    let mut packets = Vec::new();
+    if let Some(blob) = tech.blob.filter(|_| tech.repeats.0 > 0) {
+        let (seq, ack) = (orig.seq.wrapping_add(tech.seq_shift as u32), orig.ack.wrapping_add(BADSEQ_ACK_INCREMENT as u32));
+        let fake = packet::segment_ex(orig, seq, ack, &Opts { md5: None, ts: orig.ts }, next_id(), blob);
+        packets = vec![fake; tech.repeats.0];
+    }
+    let fakes = packets.len();
+    let mid = midsld(hello).map(|m| m - tech.mid_back).filter(|m| *m > 1 && *m < data.len());
+    let mut edges = vec![0, 1];
+    edges.extend(mid);
+    edges.push(data.len());
+    let mut parts: Vec<(usize, &[u8])> = Vec::new();
+    for w in edges.windows(2) {
+        parts.extend(data[w[0]..w[1]].chunks(MAX_PART).enumerate().map(|(i, c)| (w[0] + i * MAX_PART, c)));
+    }
+    for (at, part) in parts.into_iter().rev() {
+        packets.push(packet::segment(orig, orig.seq.wrapping_add(at as u32), orig.ts, next_id(), part));
+    }
+    Some(Out { packets, next_ip_id: next_id(), split_pos: 1, fallback: None, fakes })
+}
+
 fn midsld(hello: &[u8]) -> Option<usize> {
     let (at, len) = tls::sni_range(hello)?;
     let host = std::str::from_utf8(&hello[at..at + len]).ok()?.trim_end_matches('.');
@@ -428,6 +499,37 @@ mod tests {
 
     fn zeros(b: &mut [u8]) {
         b.fill(0xAB);
+    }
+
+    #[test]
+    fn video_techniques_cut_the_whole_hello_in_reverse_order() {
+        let host = "rr1---sn-4g5lznl7.googlevideo.com";
+        let short = tls::with_sni(FAKE_DEFAULT, host).unwrap();
+        let long = tls::with_padding(&short, 1800).unwrap();
+        let mut rnd = zeros;
+        for hello in [&short, &long] {
+            for (tech, fakes) in [(YT_WS, 5), (YT_WS2, 0)] {
+                let raw = sample_v4(&hello[..hello.len().min(1400)], true);
+                let o = packet::parse(&raw).unwrap();
+                let out = multi_disorder(&o, hello, hello, &tech, &mut rnd).unwrap();
+                assert_eq!(out.fakes, fakes);
+                assert!(out.packets.iter().all(|p| packet::checksums_ok(p)));
+                for f in &out.packets[..fakes] {
+                    let f = packet::parse(f).unwrap();
+                    assert_eq!((f.payload(), f.seq, f.ack), (&[0u8; 4][..], o.seq.wrapping_sub(10000), o.ack.wrapping_sub(66000)));
+                }
+                let parts: Vec<Tcp> = out.packets[fakes..].iter().map(|p| packet::parse(p).unwrap()).collect();
+                assert!(parts.windows(2).all(|w| w[0].seq > w[1].seq), "части идут с конца");
+                let back: Vec<u8> = parts.iter().rev().flat_map(|p| p.payload().to_vec()).collect();
+                assert_eq!(&back, hello);
+                assert_eq!(parts.last().unwrap().payload(), &hello[..1]);
+                let mid = midsld(hello).unwrap() - tech.mid_back;
+                assert!(parts.iter().any(|p| p.seq == o.seq + mid as u32));
+                assert!(parts.iter().all(|p| p.payload().len() <= MAX_PART && !p.payload().windows(11).any(|w| w == b"googlevideo")));
+            }
+        }
+        assert_eq!((by_name("yt-ws2"), by_name("ttl"), by_name("nope")), (YT_WS2, TTL, GENERAL));
+        assert!(technique("yt-ws").is_none() && is_video("yt-ws") && !is_video("wssize"));
     }
 
     #[test]

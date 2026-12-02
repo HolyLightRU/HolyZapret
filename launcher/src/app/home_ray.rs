@@ -23,6 +23,14 @@ impl RayHome {
         self.live.as_ref().filter(|_| self.fresh).and_then(|l| l.warp.as_ref())
     }
 
+    pub fn running(&self) -> bool {
+        self.fresh
+    }
+
+    pub fn active_apps(&self) -> Vec<String> {
+        self.live.as_ref().filter(|_| self.fresh).map(|l| ray::by_app(l).into_iter().map(|a| a.app).collect()).unwrap_or_default()
+    }
+
     pub fn totals(&self) -> Option<(u64, u64, u64, u64)> {
         let live = self.live.as_ref().filter(|_| self.fresh)?;
         let rows = &live.history;
@@ -83,7 +91,7 @@ pub(super) fn tile_sized(ui: &mut egui::Ui, label: &str, value: &str, sub: &str,
         .show(ui, |ui| stat(ui, label, value, sub, color, size));
 }
 
-fn stat(ui: &mut egui::Ui, label: &str, value: &str, sub: &str, color: Color32, size: f32) {
+pub(super) fn stat(ui: &mut egui::Ui, label: &str, value: &str, sub: &str, color: Color32, size: f32) {
     ui.set_width(ui.available_width());
     ui.spacing_mut().item_spacing.y = 2.0;
     ui.label(muted(label));
@@ -207,7 +215,7 @@ pub fn sites(live: &ray::Live, adaptive: bool, total: usize) -> Vec<(String, Sit
         let mut tried: Vec<&str> = tries[from..].iter().map(|(t, _)| *t).collect();
         tried.sort_unstable();
         tried.dedup();
-        let state = if adaptive && tried.len() < limit(h, total) { Site::Tuning(tried.len()) } else { Site::Failing };
+        let state = if adaptive && !rayoflight::desync::is_video(tech) && tried.len() < limit(h, total) { Site::Tuning(tried.len()) } else { Site::Failing };
         out.push((h.to_string(), state));
     }
     out

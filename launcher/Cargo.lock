@@ -1906,7 +1906,7 @@ checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
 name = "holyzapret-launcher"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -1929,6 +1929,7 @@ dependencies = [
  "ureq",
  "webpki-roots",
  "window-vibrancy",
+ "windows",
  "windows-sys 0.61.2",
  "winreg",
  "zip",
@@ -3333,7 +3334,7 @@ dependencies = [
 
 [[package]]
 name = "rayoflight"
-version = "3.3.0"
+version = "3.4.0"
 dependencies = [
  "aes",
  "embed-resource",

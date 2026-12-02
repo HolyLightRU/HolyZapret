@@ -185,6 +185,26 @@ pub fn resume(paths: &Paths, p: Paused) -> anyhow::Result<String> {
     Ok(format!("Служба переустановлена с «{}»", s.name))
 }
 
+pub fn resume_fitting(paths: &Paths, p: Paused) -> anyhow::Result<String> {
+    let _op = exclusive();
+    let engine = super::ray::exe(paths).ok_or_else(|| anyhow::anyhow!("не найден {}", super::ray::EXE))?;
+    let args = super::ray::fitting_args(paths, &engine)?;
+    super::ray::write_args(paths, &args, &super::ray::new_stamp())?;
+    if !p.running {
+        return Ok("Настройки службы готовы".into());
+    }
+    start()?;
+    let mut steady = 0;
+    for _ in 0..40 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        steady = if query(SERVICE) == ServiceState::Running { steady + 1 } else { 0 };
+        if steady == 8 {
+            return Ok("Защита снова включена".into());
+        }
+    }
+    anyhow::bail!("служба не запустилась. Включите защиту на главной")
+}
+
 pub fn install_variant(paths: &Paths, s: &Strategy) -> anyhow::Result<String> {
     apply_variant(s);
     install(paths, s)
@@ -268,14 +288,10 @@ pub fn unload_windivert() -> anyhow::Result<()> {
     if process_running("HolyZapret.exe") || process_running("winws.exe") || process_running(super::ray::EXE) {
         anyhow::bail!("драйвер занят движком, сначала выключите защиту");
     }
-    for d in ["WinDivert", "WinDivert14"] {
-        run_hidden("sc", &["stop", d]);
-        run_hidden("sc", &["delete", d]);
+    match super::driver::release(None) {
+        Ok(None) => Ok(()),
+        Ok(Some(why)) | Err(why) => anyhow::bail!("{why}"),
     }
-    if query("WinDivert") == ServiceState::Running {
-        anyhow::bail!("драйвер не выгрузился, поможет перезагрузка");
-    }
-    Ok(())
 }
 
 pub fn restart() -> anyhow::Result<()> {
@@ -297,24 +313,80 @@ fn remove_quiet() {
     run_hidden("sc", &["delete", SERVICE]);
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Dropped {
+    Removed,
+    Absent,
+    Foreign(std::path::PathBuf),
+    Stuck,
+}
+
+fn image(name: &str) -> Option<std::path::PathBuf> {
+    RegKey::predef(HKEY_LOCAL_MACHINE)
+        .open_subkey(format!(r"System\CurrentControlSet\Services\{name}"))
+        .ok()?
+        .get_value::<String, _>("ImagePath")
+        .ok()
+        .and_then(|c| super::procs::exe_from_command(&c))
+}
+
+pub fn protecting(paths: &Paths) -> bool {
+    image(SERVICE).is_some_and(|p| super::procs::under(&p, &paths.root)) && query(SERVICE) == ServiceState::Running
+}
+
+pub fn drop_ours(name: &str, root: &std::path::Path) -> Dropped {
+    let _op = exclusive();
+    if query(name) == ServiceState::NotInstalled {
+        return Dropped::Absent;
+    }
+    match image(name) {
+        Some(p) if super::procs::under(&p, root) => {}
+        Some(p) => return Dropped::Foreign(super::procs::install_dir(&p)),
+        None => return Dropped::Stuck,
+    }
+    run_hidden("net", &["stop", name]);
+    run_hidden("sc", &["delete", name]);
+    for _ in 0..20 {
+        if query(name) == ServiceState::NotInstalled {
+            return Dropped::Removed;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Dropped::Stuck
+}
+
 pub fn remove() -> Result<String, String> {
+    let (text, driver) = remove_all(None)?;
+    Ok(match driver {
+        Ok(None) => text,
+        Ok(Some(why)) | Err(why) => format!("{text}. {why}"),
+    })
+}
+
+pub fn remove_fully(root: &std::path::Path) -> Result<String, String> {
+    super::appcheck::unload(std::time::Duration::from_secs(3));
+    let (text, driver) = remove_all(Some(root))?;
+    driver.map(|_| text)
+}
+
+type Driver = Result<Option<String>, String>;
+
+fn remove_all(root: Option<&std::path::Path>) -> Result<(String, Driver), String> {
     let _op = exclusive();
     let existed = query(SERVICE) != ServiceState::NotInstalled;
     remove_quiet();
     super::ray::remove();
-    for d in ["WinDivert", "WinDivert14"] {
-        run_hidden("net", &["stop", d]);
-        run_hidden("sc", &["delete", d]);
-    }
     kill_process("HolyZapret.exe");
     kill_process("winws.exe");
+    let driver = super::driver::release(root);
     if super::settings::ray_gateway() {
         let _ = super::gateway::apply(false);
     }
     if query(SERVICE) != ServiceState::NotInstalled || super::ray::installed() {
         return Err("Не удалось удалить службу: нужны права администратора. Запустите лаунчер от имени администратора".into());
     }
-    Ok(if existed { "Служба HolyZapret удалена".into() } else { "Служба не была установлена, процессы остановлены".into() })
+    let text = if existed { "Служба HolyZapret удалена" } else { "Служба не была установлена, процессы остановлены" };
+    Ok((text.into(), driver))
 }
 
 #[cfg(test)]

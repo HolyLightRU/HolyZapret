@@ -227,9 +227,10 @@ impl App {
 
     pub(super) fn sites_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.video_card(ui, ctx);
             self.sites_card(ui, ctx);
             ui.add_space(2.0);
-            self.picker_card(ui, ctx);
+            self.picker_card(ui);
             if !self.picker.results.is_empty() {
                 ui.add_space(2.0);
                 self.picker_results(ui, ctx);
@@ -253,11 +254,11 @@ impl App {
         let mut remove: Option<String> = None;
         let mut pick: Option<String> = None;
         let mut pick_all = false;
-        let can_pick = !self.busy && !self.rules.running() && !self.sites_running && self.paths.is_some();
+        let can_pick = !self.busy && !self.video_busy() && !self.rules.running() && !self.sites_running && self.paths.is_some();
         let failed: Vec<String> = self.sites.iter().filter(|s| !s.ok).map(|s| s.url.clone()).collect();
         let listed = self.paths.as_ref().map(|p| checks::load_sites(p).len()).unwrap_or(0);
         let pick_label = self.picker_start_label();
-        let pick_free = !self.busy && !self.picker.running && self.paths.is_some();
+        let pick_free = !self.busy && !self.video_busy() && !self.picker.running && self.paths.is_some();
         theme::card(ui, |ui| {
             theme::row(ui, 36.0, |ui| {
                 ui.label(RichText::new("Сайты").font(theme::semibold(17.0)).strong());
@@ -268,7 +269,7 @@ impl App {
                             start_pick = true;
                         }
                     });
-                    ui.add_enabled_ui(!self.sites_running && self.paths.is_some(), |ui| {
+                    ui.add_enabled_ui(!self.sites_running && !self.video_busy() && self.paths.is_some(), |ui| {
                         let label = if done == 0 { "Проверить" } else { "Проверить снова" };
                         if crate::theme::button(ui, label).clicked() {
                             start = true;

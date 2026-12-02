@@ -1,4 +1,5 @@
 use super::paths::Paths;
+use std::cmp::Ordering;
 use std::fmt;
 use std::fs;
 use std::io::{Cursor, Read};
@@ -6,6 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/HolyLightRU/HolyZapret/releases/latest";
+const ALL: &str = "https://api.github.com/repos/HolyLightRU/HolyZapret/releases?per_page=30";
 const TMP_DIR: &str = ".update.tmp";
 const SKIP_DIRS: [&str; 4] = ["launcher", ".git", ".idea", TMP_DIR];
 const LOCKING: [&str; 2] = ["HolyZapret.exe", "winws.exe"];
@@ -67,8 +69,39 @@ fn strip_v(tag: &str) -> &str {
     t.strip_prefix(['v', 'V']).unwrap_or(t)
 }
 
-pub fn parse_release(json: &str) -> anyhow::Result<Release> {
+#[cfg(test)]
+fn parse_release(json: &str) -> anyhow::Result<Release> {
+    release_of(&serde_json::from_str(json)?)
+}
+
+fn parse_stable(json: &str) -> anyhow::Result<Release> {
     let v: serde_json::Value = serde_json::from_str(json)?;
+    let rel = release_of(&v)?;
+    if v["prerelease"].as_bool() == Some(true) || is_test(&rel.version) {
+        anyhow::bail!("GitHub предложил тестовую версию {} вместо обычного релиза", rel.version);
+    }
+    Ok(rel)
+}
+
+fn parse_newest(json: &str) -> anyhow::Result<Release> {
+    let v: serde_json::Value = serde_json::from_str(json)?;
+    let list = v.as_array().ok_or_else(|| anyhow::anyhow!("в ответе GitHub нет списка релизов"))?;
+    let mut best: Option<(Version, Release)> = None;
+    for r in list {
+        if r["draft"].as_bool() != Some(false) {
+            continue;
+        }
+        let Some(pre) = r["prerelease"].as_bool() else { continue };
+        let Ok(rel) = release_of(r) else { continue };
+        let Some(ver) = Version::parse(&rel.version).filter(|v| !pre || v.is_test()) else { continue };
+        if rel.sha_url.is_some() && best.as_ref().is_none_or(|(b, _)| ver > *b) {
+            best = Some((ver, rel));
+        }
+    }
+    best.map(|(_, rel)| rel).ok_or_else(|| anyhow::anyhow!("на GitHub нет подходящих версий"))
+}
+
+fn release_of(v: &serde_json::Value) -> anyhow::Result<Release> {
     let tag = v["tag_name"].as_str().ok_or_else(|| anyhow::anyhow!("в ответе GitHub нет версии"))?;
     let version = strip_v(tag).to_string();
     if version.is_empty() {
@@ -95,11 +128,12 @@ pub fn parse_release(json: &str) -> anyhow::Result<Release> {
     Ok(Release { version, zip_url, sha_url })
 }
 
-pub fn latest() -> anyhow::Result<Release> {
+pub fn latest(test: bool) -> anyhow::Result<Release> {
+    let url = if test { ALL } else { API };
     let json = super::fetch::with_retry(3, || {
-        Ok(agent(30).get(API).header("Accept", "application/vnd.github+json").call()?.body_mut().read_to_string()?)
+        Ok(agent(30).get(url).header("Accept", "application/vnd.github+json").call()?.body_mut().read_to_string()?)
     })?;
-    parse_release(&json)
+    if test { parse_newest(&json) } else { parse_stable(&json) }
 }
 
 pub fn notes(version: &str) -> anyhow::Result<String> {
@@ -113,26 +147,69 @@ pub fn notes(version: &str) -> anyhow::Result<String> {
     Ok(body)
 }
 
-fn numbers(v: &str) -> Option<Vec<u64>> {
-    let v = strip_v(v);
-    if v.is_empty() {
-        return None;
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Mark {
+    Number(u64),
+    Word(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Version {
+    numbers: Vec<u64>,
+    marks: Vec<Mark>,
+}
+
+impl Version {
+    fn parse(text: &str) -> Option<Version> {
+        let text = strip_v(text);
+        let text = text.split_once('+').map_or(text, |(v, _)| v);
+        let (main, tail) = text.split_once('-').map_or((text, None), |(m, t)| (m, Some(t)));
+        let digits = |p: &str| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit());
+        let mut numbers = main.split('.').map(|p| p.parse().ok().filter(|_| digits(p))).collect::<Option<Vec<u64>>>()?;
+        while numbers.len() > 1 && numbers.last() == Some(&0) {
+            numbers.pop();
+        }
+        let mark = |p: &str| {
+            if digits(p) {
+                p.parse().ok().map(Mark::Number)
+            } else {
+                (!p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')).then(|| Mark::Word(p.to_string()))
+            }
+        };
+        let marks = tail.map_or(Some(Vec::new()), |t| t.split('.').map(mark).collect())?;
+        Some(Version { numbers, marks })
     }
-    v.split('.').map(|p| p.parse().ok()).collect()
+
+    fn is_test(&self) -> bool {
+        !self.marks.is_empty()
+    }
+}
+
+impl Ord for Version {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.numbers.cmp(&other.numbers).then_with(|| match (self.is_test(), other.is_test()) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            _ => self.marks.cmp(&other.marks),
+        })
+    }
+}
+
+impl PartialOrd for Version {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+pub fn is_test(version: &str) -> bool {
+    Version::parse(version).is_some_and(|v| v.is_test())
 }
 
 pub fn is_newer(local: &str, remote: &str) -> bool {
-    if strip_v(remote).is_empty() {
-        return false;
-    }
-    match (numbers(local), numbers(remote)) {
-        (Some(mut l), Some(mut r)) => {
-            let n = l.len().max(r.len());
-            l.resize(n, 0);
-            r.resize(n, 0);
-            r > l
-        }
-        _ => strip_v(local) != strip_v(remote),
+    match (Version::parse(local), Version::parse(remote)) {
+        (Some(l), Some(r)) => r > l,
+        (None, Some(_)) => true,
+        (_, None) => false,
     }
 }
 
@@ -451,6 +528,37 @@ pub fn download(rel: &Release, progress: Option<&super::fetch::Progress>) -> any
     Ok(bytes)
 }
 
+pub fn is_source(root: &Path) -> bool {
+    root.join("launcher").join("Cargo.toml").is_file()
+}
+
+pub fn with_unpacked<T>(bytes: &[u8], job: impl FnOnce(&Path) -> anyhow::Result<T>) -> anyhow::Result<T> {
+    let dir = std::env::temp_dir().join(format!("holyzapret-check-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let r = fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|_| extract(bytes, &dir)).and_then(|_| release_root(&dir)).and_then(|root| job(&root));
+    let _ = fs::remove_dir_all(&dir);
+    r
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Leave {
+    Update,
+    Back,
+    Stay,
+}
+
+pub fn after_test_channel(local: &str, stable: &str) -> Leave {
+    match (Version::parse(local), Version::parse(stable)) {
+        (Some(l), Some(s)) if s > l => Leave::Update,
+        (Some(l), Some(s)) if l.is_test() && s < l => Leave::Back,
+        _ => Leave::Stay,
+    }
+}
+
+pub fn offered(local: &str, remote: &str, test_build: bool) -> bool {
+    is_newer(local, remote) || (test_build && !is_test(local) && !is_test(remote) && Version::parse(local).is_some_and(|l| Version::parse(remote) == Some(l)))
+}
+
 pub fn install(paths: &Paths, rel: &Release, bytes: &[u8]) -> anyhow::Result<Summary> {
     ensure_stopped()?;
     install_zip(paths, bytes, &rel.version)
@@ -588,7 +696,7 @@ mod tests {
         assert!(parse_release(r#"{"tag_name":"v1","assets":[]}"#).is_err());
         assert!(parse_release(r#"{"message":"Not Found"}"#).is_err());
         assert!(parse_release("not json").is_err());
-        let _: fn() -> anyhow::Result<Release> = latest;
+        let _: fn(bool) -> anyhow::Result<Release> = latest;
         let _: fn(&Release, Option<&super::super::fetch::Progress>) -> anyhow::Result<Vec<u8>> = download;
         let _: fn(&Paths, &Release, &[u8]) -> anyhow::Result<Summary> = install;
     }
@@ -606,6 +714,89 @@ mod tests {
         assert!(is_newer("abc", "2.0.0"));
         assert!(is_newer("2.0.0-beta", "2.0.0"));
         assert!(!is_newer("2.0.2", ""));
+        assert!(!is_newer("2.0.2", "abc") && !is_newer("2.0.2", "3.0.x") && !is_newer("2.0.2", "3.+1"), "непонятную версию не ставим");
+    }
+
+    #[test]
+    fn test_versions_stand_between_releases() {
+        let order = ["3.3.0", "3.3.1", "3.4.0-alpha", "3.4.0-beta", "3.4.0-beta.1", "3.4.0-beta.2", "3.4.0-beta.10", "3.4.0-rc.1", "3.4.0", "3.4.1-beta.1", "3.4.1"];
+        for (i, a) in order.iter().enumerate() {
+            for (j, b) in order.iter().enumerate() {
+                assert_eq!(is_newer(a, b), j > i, "{a} и {b}");
+            }
+        }
+        assert!(is_newer("v3.4.0-beta.1", "V3.4.0-beta.2") && !is_newer("3.4-beta.1", "3.4.0-beta.1"));
+        assert!(!is_newer("3.4.0+a", "3.4.0+b"), "метка сборки не делает версию новее");
+        assert!(is_test("v3.4.0-beta.1") && !is_test("3.4.0") && !is_test("3.4.0+a-b"));
+        for bad in ["3.4.0-", "3.4.0-beta..1", "3.4.0-бета", "-beta.1", "3..4", ""] {
+            assert!(Version::parse(bad).is_none() && !is_test(bad) && !is_newer("3.3.0", bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn leaving_the_test_channel_offers_the_right_thing() {
+        assert_eq!(after_test_channel("3.4.0-beta.2", "3.3.0"), Leave::Back);
+        assert_eq!(after_test_channel("3.4.0-beta.2", "3.4.0"), Leave::Update);
+        assert_eq!(after_test_channel("3.4.0", "3.4.0"), Leave::Stay);
+        assert_eq!(after_test_channel("3.4.0", "3.3.0"), Leave::Stay, "обычную версию не понижаем");
+        assert_eq!(after_test_channel("3.4.0-beta.2", "непонятно"), Leave::Stay);
+        assert!(offered("3.3.0", "3.4.0-beta.1", false) && !offered("3.4.0-beta.1", "3.3.0", true) && !offered("3.4.0-beta.1", "3.4.0-beta.1", true));
+        assert!(offered("3.3.1", "3.3.1", true) && !offered("3.3.1", "3.3.1", false) && offered("3.4.0-beta.1", "3.4.0", false));
+    }
+
+    #[test]
+    fn source_folder_and_unpacked_check_folder() {
+        let root = temp("source");
+        assert!(!is_source(&root));
+        put_file(&root, "launcher/Cargo.toml", "x");
+        assert!(is_source(&root));
+        let _ = fs::remove_dir_all(&root);
+        let zip = build_zip("", &release_entries());
+        let mut seen = PathBuf::new();
+        let r = with_unpacked(&zip, |p| {
+            seen = p.to_path_buf();
+            assert!(p.join("bin").is_dir());
+            anyhow::bail!("отказ") as anyhow::Result<()>
+        });
+        assert!(r.is_err() && !seen.exists(), "папка проверки удаляется и после отказа");
+        assert!(with_unpacked(b"not a zip", |_| Ok(())).is_err());
+    }
+
+    fn entry(tag: &str, pre: bool, draft: bool, sha: bool) -> String {
+        let name = format!("Holy-Zapret-{}.zip", strip_v(tag));
+        let hash = if sha { format!(r#",{{"name":"{name}.sha256","browser_download_url":"https://x/{name}.sha256"}}"#) } else { String::new() };
+        format!(r#"{{"tag_name":"{tag}","prerelease":{pre},"draft":{draft},"assets":[{{"name":"{name}","browser_download_url":"https://x/{name}"}}{hash}]}}"#)
+    }
+
+    #[test]
+    fn ordinary_channel_never_takes_a_test_version() {
+        assert_eq!(parse_stable(&entry("v3.4.0", false, false, true)).unwrap().version, "3.4.0");
+        assert!(parse_stable(&entry("v3.4.0-beta.1", true, false, true)).is_err());
+        assert!(parse_stable(&entry("v3.4.0-beta.1", false, false, true)).is_err(), "тестовая версия без пометки");
+        assert!(parse_stable(&entry("v3.4.0", true, false, true)).is_err(), "обычный номер с пометкой пре-релиза");
+    }
+
+    #[test]
+    fn test_channel_takes_the_newest_complete_version() {
+        let pick = |list: &[String]| parse_newest(&format!("[{}]", list.join(","))).map(|r| r.version);
+        let beta = |n: u32| entry(&format!("v3.4.0-beta.{n}"), true, false, true);
+        let old = entry("v3.3.0", false, false, true);
+        assert_eq!(pick(&[beta(2), old.clone(), beta(10), beta(9)]).unwrap(), "3.4.0-beta.10", "важен номер, а не порядок");
+        assert_eq!(pick(&[beta(3), entry("v3.4.0", false, false, true)]).unwrap(), "3.4.0", "обычный релиз новее его тестовых версий");
+        assert_eq!(pick(&[entry("v3.5.0-beta.1", true, true, true), beta(1)]).unwrap(), "3.4.0-beta.1", "черновик");
+        assert_eq!(pick(&[entry("v3.5.0-beta.1", true, false, false), beta(1)]).unwrap(), "3.4.0-beta.1", "нет хеша");
+        assert_eq!(pick(&[entry("v3.5.0", true, false, true), beta(1)]).unwrap(), "3.4.0-beta.1", "обычный номер с пометкой пре-релиза");
+        assert_eq!(pick(&[entry("nightly", true, false, true), r#"{"tag_name":"v9.0.0","prerelease":false,"draft":false,"assets":[]}"#.into(), old]).unwrap(), "3.3.0");
+        assert!(pick(&[]).is_err() && parse_newest(r#"{"message":"Not Found"}"#).is_err() && parse_newest("нет").is_err());
+    }
+
+    #[test]
+    #[ignore]
+    fn both_channels_answer_live() {
+        for test in [false, true] {
+            let r = latest(test).unwrap();
+            println!("тестовый канал {test}: {}, хеш есть: {}", r.version, r.sha_url.is_some());
+        }
     }
 
     #[test]

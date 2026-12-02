@@ -85,6 +85,10 @@ fn outcome_block(out: &mut String, place: Option<usize>, o: &Outcome, input: &In
             format!("  - {} / {} ({}): {}{mark}", t.category, t.name, kind(t.kind), c.detail())
         })
         .collect();
+    let unproven = picker::unproven_names(input.targets, &o.checks);
+    if !unproven.is_empty() {
+        let _ = writeln!(out, "Открылись, но с оговоркой: {}", unproven.join(", "));
+    }
     if failed.is_empty() {
         let _ = writeln!(out, "Все проверки пройдены");
     } else {
@@ -120,6 +124,12 @@ pub fn build(input: &Input) -> String {
         .collect();
     if !dead.is_empty() {
         let _ = writeln!(out, "Недоступны и без обхода, и со всеми приёмами (похоже на блокировку по IP): {}", dead.join(", "));
+    }
+    let all: Vec<Outcome> = input.ordered.iter().map(|o| (*o).clone()).collect();
+    let unproven: Vec<String> =
+        input.targets.iter().zip(picker::unproven_checks(input.targets, &all)).filter(|(_, u)| *u).map(|(t, _)| format!("{} / {}", t.category, t.name)).collect();
+    if !unproven.is_empty() {
+        let _ = writeln!(out, "Не учитывались при выборе лучшей (объём загрузки не проверить, ответ короткий или слишком медленный): {}", unproven.join(", "));
     }
     for (title, lines) in &input.sections {
         let _ = writeln!(out, "\n== {title} ==");
@@ -199,9 +209,51 @@ mod tests {
     use crate::core::picker::{Check, parse_targets};
 
     #[test]
+    fn report_tells_stopped_slow_and_unproven_downloads_apart() {
+        use crate::core::picker::{CheckKind, HOSTING, Target, weigh};
+        use crate::core::volume::{Run, Step, Volume};
+        let t = |name: &str, cat: &str| Target { name: name.into(), category: cat.into(), url: format!("https://{name}/"), kind: CheckKind::Freeze };
+        let targets = [t("Contabo", HOSTING), t("OVH", HOSTING), t("AWS", HOSTING), t("DiscordAsset", "Discord")];
+        let c = |i: usize, code: u32, v: Volume| weigh(&targets[i].category, Run { step: Step::Dead, code, exit: 0, ms: 100 }, v);
+        let o = |name: &str, ovh: Volume| Outcome {
+            name: name.into(),
+            path: None,
+            error: None,
+            checks: vec![c(0, 404, Volume::Short(355)), c(1, 206, ovh), c(2, 206, Volume::Slow(81_506)), c(3, 206, Volume::Short(24_565))],
+            ray: None,
+        };
+        let (a, b) = (o("Без обхода", Volume::Stalled(33_304, 34_000)), o("general", Volume::Full(262_144)));
+        let root = PathBuf::from(r"C:\hz");
+        let input = Input {
+            when: "30.11 20:10".into(),
+            version: String::new(),
+            launcher: String::new(),
+            game: String::new(),
+            root: &root,
+            targets: &targets,
+            ordered: vec![&a, &b],
+            noisy: vec![],
+            isp: String::new(),
+            city: String::new(),
+            problem: String::new(),
+            unreachable: vec![],
+            diag: &[],
+            sections: vec![],
+            log: vec![],
+        };
+        let r = build(&input);
+        assert!(r.contains("ответ короткий или слишком медленный): Хостинги / Contabo\n"), "{r}");
+        assert!(r.contains("Хостинги / OVH (загрузка): HTTP 206, загрузка дважды остановилась: 33 и 34 КБ\n"), "{r}");
+        assert!(r.contains("Хостинги / Contabo (загрузка): HTTP 404, объём не проверен: ответ всего 1 КБ\n"), "{r}");
+        let soft = "Открылись, но с оговоркой: Хостинги / AWS (медленно, но загрузка шла (80 КБ)), Discord / DiscordAsset (объём не проверен: ответ всего 24 КБ)\n";
+        assert_eq!(r.matches(soft).count(), 2, "{r}");
+        assert!(r.contains("== Без обхода: 2/4") && r.contains("general: 3/4"), "{r}");
+    }
+
+    #[test]
     fn report_lists_failures_by_target() {
         let targets = parse_targets("### Discord\nDiscordMain = \"https://discord.com\"\n");
-        let c = |ok, exit, code| Check { ok, frozen: false, ms: 100, code, exit, skipped: false };
+        let c = |ok, exit, code| Check { ok, frozen: false, ms: 100, code, exit, skipped: false, volume: Default::default() };
         let base = Outcome { name: "Без обхода".into(), path: None, error: None, checks: vec![c(false, 28, 0), c(false, 35, 0)], ray: None };
         let root = PathBuf::from(r"C:\hz");
         let best = Outcome {

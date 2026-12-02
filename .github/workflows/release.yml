@@ -34,7 +34,8 @@ jobs:
         id: ver
         run: |
           $tag = $env:TAG
-          if ($tag -notmatch '^v\d+(\.\d+)*$') { throw "Тег '$tag' должен выглядеть как v2.0.3" }
+          if ($tag -notmatch '^v\d+(\.\d+)*(-beta\.[1-9]\d*)?$') { throw "Тег '$tag' должен выглядеть как v2.0.3 или v2.0.3-beta.1" }
+          $beta = $tag.Contains("-beta.").ToString().ToLower()
           $version = $tag.Substring(1)
           $cargo = (Get-Content launcher/Cargo.toml -Raw) -match '(?m)^version\s*=\s*"([^"]+)"'
           if (-not $cargo) { throw "В launcher/Cargo.toml не найдена version" }
@@ -43,6 +44,7 @@ jobs:
           if ($cargoVersion -ne $version) { $bad += "launcher/Cargo.toml: $cargoVersion" }
           if ($bad.Count -gt 0) { throw "Версии не совпадают с тегом $tag -> $($bad -join ', ')" }
           "version=$version" >> $env:GITHUB_OUTPUT
+          "beta=$beta" >> $env:GITHUB_OUTPUT
 
       - uses: dtolnay/rust-toolchain@stable
 
@@ -58,7 +60,14 @@ jobs:
 
       - name: Сборка лаунчера и RayOfLight
         working-directory: launcher
-        run: cargo build --release --workspace
+        run: |
+          $beta = "${{ steps.ver.outputs.beta }}" -eq "true"
+          if ($beta) { $env:HZ_CHANNEL = "beta" } else { Remove-Item Env:HZ_CHANNEL -ErrorAction SilentlyContinue }
+          cargo build --release --workspace
+          if ($LASTEXITCODE -ne 0) { throw "cargo завершился с кодом $LASTEXITCODE" }
+          $product = (Get-Item "target/release/holyzapret-launcher.exe").VersionInfo.ProductName
+          $expected = if ($beta) { "HolyZapret (тестовая сборка)" } else { "HolyZapret" }
+          if ($product -ne $expected) { throw "Собралось '$product', а нужно '$expected'" }
 
       - name: Упаковка
         id: pack
@@ -107,10 +116,20 @@ jobs:
         run: |
           $zip = "${{ steps.pack.outputs.zip }}"
           $sha = "${{ steps.pack.outputs.sha }}"
-          gh release view $env:TAG *> $null
+          $beta = "${{ steps.ver.outputs.beta }}" -eq "true"
+          $found = gh release view $env:TAG --json isPrerelease --jq .isPrerelease 2> $null
           if ($LASTEXITCODE -eq 0) {
+            if (($found -eq "true") -ne $beta) { throw "У релиза $env:TAG неверная пометка пре-релиза. Исправьте её на GitHub и запустите сборку снова" }
             gh release upload $env:TAG $zip $sha --clobber
+          } elseif ($beta) {
+            gh release create $env:TAG $zip $sha --verify-tag --prerelease --latest=false --title "HolyZapret ${{ steps.ver.outputs.version }} (тестовая версия)" --generate-notes
           } else {
             gh release create $env:TAG $zip $sha --title "HolyZapret ${{ steps.ver.outputs.version }}" --generate-notes
           }
           if ($LASTEXITCODE -ne 0) { throw "gh завершился с кодом $LASTEXITCODE" }
+          if ($beta) {
+            $latest = gh api "repos/$env:GITHUB_REPOSITORY/releases/latest" --jq .tag_name
+            if ($LASTEXITCODE -ne 0) { throw "Не удалось проверить последний обычный релиз, код $LASTEXITCODE" }
+            if ($latest -match "-") { throw "GitHub показывает тестовую версию $latest как последний обычный релиз" }
+            "Последний обычный релиз: $latest"
+          }

@@ -1,9 +1,12 @@
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::CloseHandle;
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+    CreateToolhelp32Snapshot, MODULEENTRY32W, Module32FirstW, Module32NextW, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPMODULE,
+    TH32CS_SNAPMODULE32, TH32CS_SNAPPROCESS,
 };
-use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, QueryFullProcessImageNameW, TerminateProcess,
+};
 
 pub const ENGINES: [&str; 3] = ["HolyZapret.exe", "winws.exe", "RayOfLight.exe"];
 
@@ -105,6 +108,75 @@ pub fn find(pred: impl Fn(&str) -> bool) -> Vec<Proc> {
     out
 }
 
+pub(super) fn has_windivert(pid: u32) -> bool {
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE | TH32CS_SNAPMODULE32, pid);
+        if snap.is_null() || snap as isize == -1 {
+            return false;
+        }
+        let mut m: MODULEENTRY32W = std::mem::zeroed();
+        m.dwSize = std::mem::size_of::<MODULEENTRY32W>() as u32;
+        let mut more = Module32FirstW(snap, &mut m) != 0;
+        let mut found = false;
+        while more && !found {
+            let len = m.szModule.iter().position(|c| *c == 0).unwrap_or(m.szModule.len());
+            let name = String::from_utf16_lossy(&m.szModule[..len]).to_lowercase();
+            found = name.starts_with("windivert") && name.ends_with(".dll");
+            more = Module32NextW(snap, &mut m) != 0;
+        }
+        CloseHandle(snap);
+        found
+    }
+}
+
+pub fn using_windivert(root: Option<&Path>) -> Vec<String> {
+    let me = std::process::id();
+    let mut out: Vec<String> = Vec::new();
+    for (pid, name) in names() {
+        if pid <= 4 || pid == me || !has_windivert(pid) {
+            continue;
+        }
+        if root.is_some_and(|r| image_path(pid).is_some_and(|p| under(&p, r))) {
+            continue;
+        }
+        if !out.contains(&name) {
+            out.push(name);
+        }
+    }
+    out.sort();
+    out
+}
+
+fn pids_under(names: &[&str], root: &Path) -> Vec<u32> {
+    let mut out = Vec::new();
+    each(|pid, name| {
+        if names.iter().any(|n| n.eq_ignore_ascii_case(name)) && image_path(pid).is_some_and(|p| under(&p, root)) {
+            out.push(pid);
+        }
+    });
+    out
+}
+
+pub fn kill_under(names: &[&str], root: &Path) -> bool {
+    for _ in 0..20 {
+        let pids = pids_under(names, root);
+        if pids.is_empty() {
+            return true;
+        }
+        for pid in pids {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+                if !h.is_null() {
+                    TerminateProcess(h, 1);
+                    CloseHandle(h);
+                }
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    pids_under(names, root).is_empty()
+}
+
 pub fn running(name: &str) -> bool {
     !list(&[name]).is_empty()
 }
@@ -157,6 +229,33 @@ mod tests {
         assert!(under(Path::new(r"\\?\C:\HZ\bin\HolyZapret.exe"), Path::new(r"C:\HZ\")));
         assert!(!under(Path::new(r"C:\HZ2\bin\winws.exe"), Path::new(r"C:\HZ")));
         assert_eq!(install_dir(Path::new(r"C:\zapret\bin\winws.exe")), PathBuf::from(r"C:\zapret"));
+    }
+
+    #[test]
+    fn only_engines_from_our_folder_are_stopped() {
+        use std::os::windows::process::CommandExt;
+        let base = std::env::temp_dir().join(format!("hz-kill-{}", std::process::id()));
+        let start = |dir: &str| {
+            let d = base.join(dir);
+            std::fs::create_dir_all(&d).unwrap();
+            let exe = d.join("hz-kill-test.exe");
+            std::fs::copy(r"C:\Windows\System32\PING.EXE", &exe).unwrap();
+            std::process::Command::new(exe)
+                .args(["-n", "60", "127.0.0.1"])
+                .creation_flags(0x0800_0000)
+                .stdout(std::process::Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+        let (mut ours, mut other) = (start("ours"), start("ours2"));
+        let stopped = kill_under(&["hz-kill-test.exe"], &base.join("ours"));
+        let other_lives = other.try_wait().unwrap().is_none();
+        let _ = other.kill();
+        let _ = other.wait();
+        let _ = ours.kill();
+        let _ = ours.wait();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(stopped && other_lives);
     }
 
     #[test]

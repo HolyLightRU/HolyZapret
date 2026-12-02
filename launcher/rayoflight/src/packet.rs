@@ -346,6 +346,18 @@ pub fn set_ttl(p: &mut [u8], ttl: u8) {
     }
 }
 
+pub fn raise_ttl(p: &mut [u8]) {
+    let ihl = p.first().map_or(0, |b| (b & 0x0F) as usize * 4);
+    if p.len() < 20 || p[0] >> 4 != 4 || ihl < 20 || p.len() < ihl {
+        return;
+    }
+    p[8] = p[8].saturating_add(1);
+    p[10] = 0;
+    p[11] = 0;
+    let c = fold(sum16(&p[..ihl], 0));
+    p[10..12].copy_from_slice(&c.to_be_bytes());
+}
+
 pub fn wscale_in(opts: &[u8]) -> Option<u8> {
     let mut i = 0;
     while i < opts.len() {
@@ -371,6 +383,33 @@ pub fn wscale(t: &Tcp) -> Option<u8> {
     wscale_in(t.raw.get(t.ip_len + 20..t.ip_len + t.tcp_len)?)
 }
 
+pub fn split_data(raw: &[u8], at: usize) -> Option<[Vec<u8>; 2]> {
+    let t = parse(raw)?;
+    let len = t.payload().len();
+    if at == 0 || at >= len {
+        return None;
+    }
+    let ip = if t.v6 { 40 } else { (raw[0] & 0x0f) as usize * 4 };
+    let head = ip + (raw.get(ip + 12)? >> 4) as usize * 4;
+    let data = raw.get(head..head + len)?;
+    let make = |part: &[u8], seq: u32, flags: u8| {
+        let mut p = raw[..head].to_vec();
+        p.extend_from_slice(part);
+        if t.v6 {
+            let n = (p.len() - 40) as u16;
+            p[4..6].copy_from_slice(&n.to_be_bytes());
+        } else {
+            let n = p.len() as u16;
+            p[2..4].copy_from_slice(&n.to_be_bytes());
+        }
+        p[ip + 4..ip + 8].copy_from_slice(&seq.to_be_bytes());
+        p[ip + 13] = flags;
+        fix_checksums(&mut p);
+        p
+    };
+    Some([make(&data[..at], t.seq, t.flags & !0x09), make(&data[at..], t.seq.wrapping_add(at as u32), t.flags)])
+}
+
 pub fn with_window(raw: &[u8], win: u16) -> Vec<u8> {
     let mut p = raw.to_vec();
     let off = match p.first().map(|b| b >> 4) {
@@ -383,6 +422,46 @@ pub fn with_window(raw: &[u8], win: u16) -> Vec<u8> {
         fix_checksums(&mut p);
     }
     p
+}
+
+pub fn swap_window(p: &mut [u8], win: u16) {
+    let off = match p.first().map(|b| b >> 4) {
+        Some(4) => (p[0] & 0x0f) as usize * 4,
+        Some(6) => 40,
+        _ => return,
+    };
+    if p.len() < off + 20 {
+        return;
+    }
+    let sum = !be16(p, off + 16) as u32 + !be16(p, off + 14) as u32 + win as u32;
+    p[off + 14..off + 16].copy_from_slice(&win.to_be_bytes());
+    p[off + 16..off + 18].copy_from_slice(&fold(sum).to_be_bytes());
+}
+
+pub fn with_scale(t: &Tcp, scale: u8) -> Option<Vec<u8>> {
+    let (from, to) = (t.ip_len + 20, t.ip_len + t.tcp_len);
+    let opts = t.raw.get(from..to)?;
+    let mut i = 0;
+    while i < opts.len() {
+        match opts[i] {
+            0 => return None,
+            1 => i += 1,
+            kind => {
+                let len = *opts.get(i + 1)? as usize;
+                if len < 2 || i + len > opts.len() {
+                    return None;
+                }
+                if kind == 3 && len == 3 {
+                    let mut p = t.raw.to_vec();
+                    p[from + i + 2] = scale;
+                    fix_checksums(&mut p);
+                    return Some(p);
+                }
+                i += len;
+            }
+        }
+    }
+    None
 }
 
 pub fn set_flags(p: &mut [u8], flags: u8) {
@@ -433,6 +512,27 @@ pub(crate) mod tests {
     use super::*;
 
     #[test]
+    fn data_packet_is_split_with_its_headers_kept() {
+        for ts in [true, false] {
+            let t0 = sample_v4(b"0123456789", ts);
+            let mut raw = t0.clone();
+            raw[33] = 0x19;
+            fix_checksums(&mut raw);
+            let whole = parse(&raw).unwrap();
+            let [a, b] = split_data(&raw, 4).unwrap();
+            let (x, y) = (parse(&a).unwrap(), parse(&b).unwrap());
+            assert_eq!((x.payload(), y.payload()), (&b"0123"[..], &b"456789"[..]));
+            assert_eq!((x.seq, y.seq), (whole.seq, whole.seq + 4));
+            assert_eq!((x.flags, y.flags), (0x10, 0x19), "PSH и FIN только у последней части");
+            assert_eq!((x.ack, x.win, x.ttl, x.ts), (whole.ack, whole.win, whole.ttl, whole.ts));
+            assert_eq!((y.ack, y.win, y.ttl, y.ts), (whole.ack, whole.win, whole.ttl, whole.ts));
+            assert_eq!(raw[40..raw.len() - 10], a[40..a.len() - 4], "параметры TCP не меняются");
+            assert!(checksums_ok(&a) && checksums_ok(&b));
+            assert!(split_data(&raw, 0).is_none() && split_data(&raw, 10).is_none() && split_data(&raw, usize::MAX).is_none());
+        }
+    }
+
+    #[test]
     fn window_is_rewritten_and_scale_is_read_from_options() {
         assert_eq!(wscale_in(&[2, 4, 5, 180, 1, 3, 3, 8, 1, 1, 4, 2]), Some(8));
         assert_eq!(wscale_in(&[1, 1, 8, 10, 0, 0, 0, 1, 0, 0, 0, 2]), None);
@@ -444,6 +544,17 @@ pub(crate) mod tests {
         let t = parse(&small).unwrap();
         assert_eq!((t.win, t.payload(), t.seq), (1, &b"hello"[..], 1000));
         assert!(checksums_ok(&small));
+        for win in [0u16, 1, 384, 65535] {
+            let mut p = raw.clone();
+            swap_window(&mut p, win);
+            assert_eq!(parse(&p).unwrap().win, win);
+            assert!(checksums_ok(&p), "{win}");
+            assert_eq!(p, with_window(&raw, win));
+        }
+        let mut bad = raw.clone();
+        break_tcp_sum(&mut bad);
+        swap_window(&mut bad, 1);
+        assert!(!checksums_ok(&bad), "испорченная сумма фейка остаётся испорченной");
     }
 
     pub fn sample_udp(payload: &[u8]) -> Vec<u8> {
@@ -489,6 +600,25 @@ pub(crate) mod tests {
         break_tcp_sum(&mut p);
         assert!(!checksums_ok(&p));
         assert!(checksums_ok(&fixed(&p)));
+    }
+
+    #[test]
+    fn raised_ttl_keeps_every_checksum_valid() {
+        let mut p = sample_v4(b"data", true);
+        let before = p.clone();
+        raise_ttl(&mut p);
+        assert_eq!(p[8], before[8] + 1);
+        assert!(checksums_ok(&p));
+        assert_eq!((&p[..8], &p[12..]), (&before[..8], &before[12..]));
+        p[8] = 255;
+        fix_checksums(&mut p);
+        raise_ttl(&mut p);
+        assert!(p[8] == 255 && checksums_ok(&p));
+        let mut short = vec![0x45; 10];
+        raise_ttl(&mut short);
+        let mut v6 = vec![0x60; 60];
+        raise_ttl(&mut v6);
+        assert!(short == vec![0x45; 10] && v6 == vec![0x60; 60]);
     }
 
     pub fn sample_v4(payload: &[u8], ts: bool) -> Vec<u8> {

@@ -29,10 +29,10 @@ pub struct CheckState {
     names: HashMap<u32, String>,
     names_at: Option<Instant>,
     picked: Option<String>,
-    running_list: Vec<String>,
-    windowed: std::collections::HashSet<String>,
+    pub(super) running_list: Vec<String>,
+    pub(super) windowed: std::collections::HashSet<String>,
     running_at: Option<Instant>,
-    filter: String,
+    pub(super) filter: String,
     target: Option<Target>,
     cache: Cache,
     judged: HashMap<Flow, (Verdict, Verdict)>,
@@ -155,6 +155,21 @@ impl App {
         self.check.stop.as_ref().is_some_and(|s| !s.load(Ordering::Relaxed))
     }
 
+    pub(super) fn check_processes(&mut self) {
+        if self.check.running_at.is_some_and(|t| t.elapsed() <= Duration::from_secs(3)) {
+            return;
+        }
+        let mut v: Vec<String> = crate::core::procs::names()
+            .into_values()
+            .filter(|n| !SKIP.iter().chain(SYSTEM.iter()).any(|s| s.eq_ignore_ascii_case(n)))
+            .collect();
+        v.sort_by_key(|n| n.to_lowercase());
+        v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+        self.check.running_list = v;
+        self.check.windowed = crate::core::procs::windowed();
+        self.check.running_at = Some(Instant::now());
+    }
+
     pub(super) fn check_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let running = self.check_running();
         if !running && self.check.started.is_some() {
@@ -171,17 +186,7 @@ impl App {
             self.check.names.extend(crate::core::procs::names());
             self.check.names_at = Some(Instant::now());
         }
-        if self.check.running_at.is_none_or(|t| t.elapsed() > Duration::from_secs(3)) {
-            let mut v: Vec<String> = crate::core::procs::names()
-                .into_values()
-                .filter(|n| !SKIP.iter().chain(SYSTEM.iter()).any(|s| s.eq_ignore_ascii_case(n)))
-                .collect();
-            v.sort_by_key(|n| n.to_lowercase());
-            v.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
-            self.check.running_list = v;
-            self.check.windowed = crate::core::procs::windowed();
-            self.check.running_at = Some(Instant::now());
-        }
+        self.check_processes();
         let seen = self.check.seen.lock().unwrap().clone();
         let apps = appcheck::group(&seen, &self.check.names, &SKIP);
         let shown = match &self.check.picked {

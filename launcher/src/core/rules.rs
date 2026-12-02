@@ -129,7 +129,10 @@ pub fn seed_text(memory: &str, rules: &[Rule], fresh: &[String]) -> String {
     for r in rules {
         let tech = if r.technique == NONE { "none" } else { r.technique.as_str() };
         for d in &r.domains {
-            let pos = lines.iter().position(|l| l.split('\t').next().is_some_and(|h| h.eq_ignore_ascii_case(d)));
+            let pos = lines.iter().position(|l| {
+                let mut f = l.split('\t');
+                f.next().is_some_and(|h| h.eq_ignore_ascii_case(d)) && !f.next().is_some_and(|t| t.starts_with("quic-"))
+            });
             let force = fresh.iter().any(|f| f.eq_ignore_ascii_case(d));
             match pos {
                 Some(i) if force => lines[i] = format!("{d}\t{tech}\t0\t0"),

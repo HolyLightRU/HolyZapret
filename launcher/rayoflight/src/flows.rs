@@ -8,13 +8,20 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{IpAddr, SocketAddr};
 use std::time::{Duration, Instant};
 
+mod confirm;
 mod freeze;
+mod names;
 mod quicflow;
+mod quicsite;
+mod videotcp;
 mod store;
+mod trace;
 mod udpauto;
 
 pub use freeze::{FETCH_WANT, FREEZE_HI, FREEZE_LO, FREEZE_STALL, Fetch, fetch_verdict};
 pub use quicflow::{QuicCfg, QuicMode};
+pub use trace::{TRACE_MAX, TRACE_TAIL, TraceRow, TraceView};
+pub use quicsite::{GROUP_BAD, GROUP_BLOCK, NO_QUIC, QUIC_GROUP, TRIAL_KEEP, VIDEO};
 pub use udpauto::{UDP_KEY, UDP_ROTATION, UDP_SWITCH_AFTER, UDP_WHY, UDP_WINDOW, udp_key};
 
 pub const MAX_REASM: usize = 16384;
@@ -41,6 +48,21 @@ enum Stage<A> {
     Done,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct Cut {
+    seq: u32,
+    zero: bool,
+}
+
+impl Cut {
+    fn apply(&self, raw: &[u8]) -> Option<[Vec<u8>; 2]> {
+        let t = packet::parse(raw)?;
+        let at = self.seq.wrapping_sub(t.seq) as usize;
+        let [a, b] = packet::split_data(raw, at)?;
+        Some(if self.zero { [packet::with_ip_id(&a, 0), packet::with_ip_id(&b, 0)] } else { [a, packet::with_ip_id(&b, desync::next_ip_id(t.ip_id))] })
+    }
+}
+
 struct Flow<A> {
     isn: Option<u32>,
     stage: Stage<A>,
@@ -50,6 +72,7 @@ struct Flow<A> {
     watch: Option<freeze::Watch>,
     sent: Option<(u32, &'static str)>,
     redo: Option<&'static str>,
+    cut: Option<Cut>,
     resent: u8,
     wscale: Option<u8>,
     wss: u8,
@@ -103,6 +126,8 @@ pub struct Stats {
     pub auto_added: u64,
     pub flushed: u64,
     pub resent: u64,
+    pub name_late: u64,
+    pub name_cut: u64,
     pub app_skipped: u64,
     pub app_all: u64,
     pub answered: u64,
@@ -170,6 +195,9 @@ impl Mode {
         if start.is_some() {
             return None;
         }
+        if name.eq_ignore_ascii_case(desync::NONE.name) {
+            return Some(Mode::Fixed(desync::NONE));
+        }
         desync::technique(name).map(Mode::Fixed)
     }
 
@@ -216,6 +244,12 @@ pub fn node_key(ip: &IpAddr) -> String {
     }
 }
 const RESEND_MAX: u8 = 3;
+const MAX_STRANGE: usize = 64;
+pub const STRANGE_WAIT: Duration = Duration::from_secs(10);
+
+fn joined<A>(held: &[(Vec<u8>, A)]) -> Vec<u8> {
+    held.iter().filter_map(|(raw, _)| packet::parse(raw)).flat_map(|t| t.payload().to_vec()).collect()
+}
 
 pub fn site_base(host: &str) -> Option<&str> {
     let labels: Vec<&str> = host.split('.').collect();
@@ -238,6 +272,8 @@ struct Pending {
     bg: bool,
     node: Option<IpAddr>,
     fname: Option<&'static str>,
+    swap: bool,
+    src: Option<IpAddr>,
 }
 
 struct Target {
@@ -263,6 +299,7 @@ pub struct Lists {
 
 pub const RECENT: usize = 300;
 pub const DEVICE: &str = "устройство ";
+pub const UNKNOWN_GUEST: &str = "хот-спота";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Decision {
@@ -279,6 +316,7 @@ pub struct Decision {
 }
 
 pub type AppLookup = Box<dyn FnMut(&Conn, Instant) -> Option<Owner> + Send>;
+pub type DeviceLookup = Box<dyn FnMut(IpAddr, u16, IpAddr, u16, bool) -> Option<IpAddr> + Send>;
 pub type UdpLookup = Box<dyn FnMut(u16, Instant) -> Option<Owner> + Send>;
 
 pub struct Engine<A> {
@@ -287,8 +325,10 @@ pub struct Engine<A> {
     flows: HashMap<Key, Flow<A>>,
     rnd: Box<dyn FnMut(&mut [u8]) + Send>,
     app_of: Option<AppLookup>,
+    device_of: Option<DeviceLookup>,
     mode: Mode,
     pending: HashMap<Key, Pending>,
+    unsure: HashMap<Key, confirm::Unsure>,
     memory: store::Store,
     next_id: u64,
     pub verbose: bool,
@@ -313,6 +353,8 @@ pub struct Engine<A> {
     name_rank: HashMap<&'static str, (u32, u32)>,
     site_names: HashMap<String, &'static str>,
     tried_names: HashMap<String, Vec<&'static str>>,
+    names: names::Names,
+    late_notes: u32,
     burned: HashMap<String, Vec<&'static str>>,
     redeemed: Vec<Instant>,
     targets: HashMap<String, Target>,
@@ -328,6 +370,28 @@ pub struct Engine<A> {
     later: Vec<String>,
     flush_dns: bool,
     pub dns_alt: bool,
+    trace: Option<trace::Trace>,
+    net: crate::tunnel::Network,
+    warp_ips: HashSet<IpAddr>,
+    strange: HashMap<IpAddr, Instant>,
+    video: quicsite::Video,
+    vtcp: videotcp::Votes,
+    no_quic: quicsite::NoQuic,
+    kept: Vec<String>,
+    ws: Option<std::sync::Arc<crate::ws::Shared>>,
+    ws_held: HashMap<Key, WsHeld<A>>,
+    rejects: Vec<(Vec<u8>, A)>,
+    pub servers: Option<std::sync::Arc<crate::vtest::Servers>>,
+    pub no_video_quic: bool,
+    pub qwatch: Option<std::sync::Arc<crate::qwatch::Shared>>,
+    pub tries: Option<std::sync::Arc<crate::vtries::Tries>>,
+}
+
+struct WsHeld<A> {
+    hello: Vec<u8>,
+    held: Vec<(Vec<u8>, A)>,
+    host: String,
+    since: Instant,
 }
 
 impl<A: Clone> Engine<A> {
@@ -338,8 +402,10 @@ impl<A: Clone> Engine<A> {
             flows: HashMap::new(),
             rnd,
             app_of: None,
+            device_of: None,
             mode: Mode::Fixed(desync::GENERAL),
             pending: HashMap::new(),
+            unsure: HashMap::new(),
             memory: store::Store::new(),
             next_id: 0,
             verbose: false,
@@ -364,6 +430,8 @@ impl<A: Clone> Engine<A> {
             name_rank: HashMap::new(),
             site_names: HashMap::new(),
             tried_names: HashMap::new(),
+            names: names::Names::default(),
+            late_notes: 0,
             burned: HashMap::new(),
             redeemed: Vec::new(),
             targets: HashMap::new(),
@@ -379,7 +447,47 @@ impl<A: Clone> Engine<A> {
             later: Vec::new(),
             flush_dns: false,
             dns_alt: false,
+            trace: None,
+            net: Default::default(),
+            warp_ips: HashSet::new(),
+            strange: HashMap::new(),
+            video: Default::default(),
+            vtcp: Default::default(),
+            no_quic: Default::default(),
+            kept: Vec::new(),
+            ws: None,
+            ws_held: HashMap::new(),
+            rejects: Vec::new(),
+            servers: None,
+            no_video_quic: false,
+            qwatch: None,
+            tries: None,
         }
+    }
+
+    pub fn set_network(&mut self, net: crate::tunnel::Network) {
+        self.warp_ips.extend(net.tunnel.iter().copied());
+        self.warp_ips.retain(|ip| !net.own.contains(ip));
+        self.strange.retain(|ip, _| !net.own.contains(ip) && !net.tunnel.contains(ip));
+        self.net = net;
+    }
+
+    fn usual_network(&mut self, src: Option<IpAddr>, at: Instant) -> bool {
+        let Some(ip) = src else { return true };
+        if self.forward {
+            return self.net.tunnel.is_empty();
+        }
+        if self.net.own.is_empty() || self.net.own.contains(&ip) {
+            return true;
+        }
+        if self.warp_ips.contains(&ip) {
+            return false;
+        }
+        if self.strange.len() >= MAX_STRANGE && !self.strange.contains_key(&ip) {
+            self.strange.clear();
+        }
+        let first = *self.strange.entry(ip).or_insert(at);
+        at.saturating_duration_since(first) >= STRANGE_WAIT
     }
 
     pub fn take_redeemed(&mut self) -> Vec<Instant> {
@@ -395,6 +503,9 @@ impl<A: Clone> Engine<A> {
     }
 
     pub fn bg_targets(&mut self, now: Instant) -> Vec<(String, SocketAddr, u8)> {
+        if !self.net.tunnel.is_empty() {
+            return Vec::new();
+        }
         let Mode::Adaptive(list) = &self.mode else { return Vec::new() };
         let total = list.iter().filter(|t| t.name != desync::WARP.name).count();
         self.targets.retain(|_, t| now.saturating_duration_since(t.seen) < FAIL_KEEP);
@@ -407,7 +518,8 @@ impl<A: Clone> Engine<A> {
             tried.dedup();
             let idle = now.saturating_duration_since(t.seen) >= BG_IDLE;
             let rested = t.probed.is_none_or(|p| now.saturating_duration_since(p) >= BG_EVERY);
-            if tried.len() >= total || !idle || !rested || busy.contains(h.as_str()) {
+            let on_none = self.memory_for(h).is_some_and(|m| list[m.idx % list.len()].name == desync::NONE.name);
+            if tried.len() >= total || !idle || !rested || on_none || busy.contains(h.as_str()) {
                 continue;
             }
             ready.push((t.probed, h.clone()));
@@ -494,9 +606,13 @@ impl<A: Clone> Engine<A> {
         self.quic.as_ref().map(|q| q.mode)
     }
 
-    fn owner_of(&mut self, src: IpAddr, local_port: u16, remote: IpAddr, remote_port: u16, now: Instant) -> Option<Owner> {
+    fn owner_of(&mut self, src: IpAddr, local_port: u16, remote: IpAddr, remote_port: u16, udp: bool, now: Instant) -> Option<Owner> {
         if self.forward {
-            return Some(Owner { pid: 0, name: Some(format!("{DEVICE}{src}")), source: Source::Table });
+            let name = match &mut self.device_of {
+                None => format!("{DEVICE}{src}"),
+                Some(f) => f(src, local_port, remote, remote_port, udp).map_or_else(|| format!("{DEVICE}{UNKNOWN_GUEST}"), |ip| format!("{DEVICE}{ip}")),
+            };
+            return Some(Owner { pid: 0, name: Some(name), source: Source::Table });
         }
         match (&mut self.app_of, self.lists.apps.is_empty() && !self.verbose && !self.track) {
             (Some(lookup), false) => lookup(&Conn { local_port, remote, remote_port }, now),
@@ -550,6 +666,108 @@ impl<A: Clone> Engine<A> {
         self
     }
 
+    pub fn with_devices(mut self, lookup: DeviceLookup) -> Self {
+        self.forward = true;
+        self.device_of = Some(lookup);
+        self
+    }
+
+    pub fn with_ws(mut self, shared: std::sync::Arc<crate::ws::Shared>) -> Self {
+        self.ws = Some(shared);
+        self
+    }
+
+    fn ws_for(&self, host: Option<&str>, key: &Key) -> Option<std::sync::Arc<crate::ws::Shared>> {
+        let ws = self.ws.as_ref().filter(|w| w.active())?;
+        let good = key.3 == 443 && key.2.is_ipv4() && host.is_some_and(crate::ws::is_server) && !self.warp_ips.contains(&key.0);
+        good.then(|| ws.clone())
+    }
+
+    fn note_server(&self, host: Option<&str>, ip: IpAddr) -> bool {
+        let video = host.is_some_and(crate::ws::is_server);
+        if let Some(s) = self.servers.as_ref().filter(|_| video) {
+            s.add(ip);
+        }
+        if let (Some(w), Some(h)) = (self.qwatch.as_ref(), host.filter(|h| crate::qwatch::is_server(h))) {
+            w.learn(h, ip, w.now());
+        }
+        video
+    }
+
+    fn note_try(&mut self, t: &packet::Tcp, now: Instant) {
+        let Some(tries) = self.tries.clone().filter(|_| t.dport == 443 && t.flags & 0x10 == 0) else { return };
+        let known = self.servers.as_ref().is_some_and(|s| s.has(&t.dst));
+        let own = known && self.owner_of(t.src, t.sport, t.dst, t.dport, false, now).is_some_and(|o| o.pid == std::process::id());
+        tries.syn((t.src, t.sport, t.dst, t.dport), own, now);
+    }
+
+    fn note_hello(&self, key: &Key, what: crate::vtries::Hello, now: Instant) {
+        if let Some(tries) = self.tries.as_ref().filter(|_| key.3 == 443) {
+            tries.hello(key, what, now);
+        }
+    }
+
+    fn ws_syn(&mut self, t: &packet::Tcp, now: Instant) -> Option<Vec<u8>> {
+        let ws = self.ws.clone()?;
+        let mut allowed = ws.armed(&t.dst) && !self.lists.ip_excludes.contains(&t.dst) && !self.warp_ips.contains(&t.src);
+        if allowed {
+            let app = self.owner_of(t.src, t.sport, t.dst, t.dport, false, now).and_then(|o| o.name);
+            allowed = !matches!(self.lists.apps.rule(app.as_deref()), AppRule::Skip);
+        }
+        ws.syn(t, allowed, now)
+    }
+
+    fn ws_may_reset(&self, ws: &crate::ws::Shared, key: &Key) -> bool {
+        let seen = self.flows.get(key).is_some_and(|f| f.isn.is_some() && f.wscale.is_some_and(|w| w > 1));
+        seen && !self.forward && !self.lists.ip_excludes.contains(&key.2) && self.ws_held.len() < MAX_FLOWS && ws.can_reset(key)
+    }
+
+    pub fn take_rejects(&mut self) -> Vec<(Vec<u8>, A)> {
+        std::mem::take(&mut self.rejects)
+    }
+
+    fn ws_release(&mut self, now: Instant) -> Vec<(Vec<u8>, A)> {
+        let Some(ws) = self.ws.clone() else { return Vec::new() };
+        self.notes.extend(ws.take_events(now));
+        let ready: Vec<Key> = self.ws_held.iter().filter(|(k, w)| ws.armed(&k.2) || now.saturating_duration_since(w.since) >= crate::ws::HOLD).map(|(k, _)| *k).collect();
+        let mut out = Vec::new();
+        for key in ready {
+            let Some(w) = self.ws_held.remove(&key) else { continue };
+            let raw = w.held[0].0.clone();
+            let Some(first) = packet::parse(&raw) else { continue };
+            let meta = w.held[0].1.clone();
+            let reset = crate::warp::reset_for(&first).filter(|_| ws.armed(&key.2) && ws.can_reset(&key));
+            if let Some(rst) = reset {
+                let mut bye = packet::segment(&first, first.seq, first.ts, desync::next_ip_id(first.ip_id), &[]);
+                packet::set_flags(&mut bye, 0x14);
+                ws.note_reset(&key, &w.host, now);
+                if let Some(t) = &self.tries {
+                    t.reset(&key);
+                }
+                self.rejects.push((rst, meta.clone()));
+                out.push((bye, meta));
+                self.flows.remove(&key);
+                continue;
+            }
+            if !ws.armed(&key.2) {
+                ws.give_up(&key.2);
+            }
+            match self.decide_now(&w.hello, w.held.clone(), false, now) {
+                Action::Send(v) => out.extend(v),
+                _ => out.extend(w.held),
+            }
+        }
+        out
+    }
+
+    fn ws_dress(&self, out: &mut [(Vec<u8>, A)]) {
+        if let Some(ws) = &self.ws {
+            for (p, _) in out.iter_mut() {
+                ws.dress(p, None);
+            }
+        }
+    }
+
     pub fn with_warp(mut self, shared: std::sync::Arc<crate::warp::Shared>) -> Self {
         if let Mode::Adaptive(list) = &mut self.mode {
             if !list.iter().any(|t| t.name == desync::WARP.name) {
@@ -563,11 +781,11 @@ impl<A: Clone> Engine<A> {
     }
 
     pub fn warp_settle(&mut self, host: Option<String>, local_port: u16, dst: IpAddr, dport: u16, outcome: Outcome, now: Instant) {
-        let owner = self.owner_of(dst, local_port, dst, dport, now);
+        let owner = self.owner_of(dst, local_port, dst, dport, false, now);
         let id = self.record(&host, &owner, true, crate::warp::WHY, Some(desync::WARP.name));
         self.stats.handled += 1;
         self.stats.by_tech.entry(desync::WARP.name).or_default().used += 1;
-        let p = Pending { host, tech: desync::WARP.name, since: now, id, ack0: None, dcid: None, bg: false, node: None, fname: None };
+        let p = Pending { host, tech: desync::WARP.name, since: now, id, ack0: None, dcid: None, bg: false, node: None, fname: None, swap: false, src: None };
         self.settle(p, outcome);
     }
 
@@ -616,26 +834,16 @@ impl<A: Clone> Engine<A> {
             }
         }
         let tried = host.and_then(|h| self.tried_names.get(h));
-        let score = |n: &str| {
-            let (ok, fails) = self.name_rank.get(n).copied().unwrap_or_default();
-            (ok as f32 + 1.0) / ((ok + fails) as f32 + 2.0)
-        };
-        desync::FAKE_NAMES
-            .iter()
-            .enumerate()
-            .filter(|(_, n)| !tried.is_some_and(|t| t.contains(n)))
-            .max_by(|a, b| score(a.1).total_cmp(&score(b.1)).then_with(|| b.0.cmp(&a.0)))
-            .map(|(_, n)| *n)
-            .unwrap_or(desync::FAKE_NAMES[0])
+        self.best_name(|n| tried.is_some_and(|t| t.contains(n))).unwrap_or(desync::FAKE_NAMES[0])
     }
 
-    fn plan(&mut self, first: &packet::Tcp, hello: &[u8], tech: &Technique, hops: Option<u8>, host: Option<&str>) -> (Option<desync::Out>, Option<&'static str>) {
+    fn plan(&mut self, first: &packet::Tcp, hello: &[u8], tech: &Technique, hops: Option<u8>, host: Option<&str>) -> (Option<desync::Out>, Option<(&'static str, bool)>) {
         if !tech.pooled {
             return (desync::first_segment(first, hello, &self.cfg, tech, hops, &mut *self.rnd), None);
         }
-        let name = self.fake_name(host);
+        let (name, swap) = self.name_at(host, &first.dst);
         let blob = desync::named_fake(&self.cfg, tech, hello, name, &mut *self.rnd);
-        (desync::first_segment_with(first, hello, &self.cfg, tech, hops, Some(&blob), &mut *self.rnd), Some(name))
+        (desync::first_segment_with(first, hello, &self.cfg, tech, hops, Some(&blob), &mut *self.rnd), Some((name, swap)))
     }
 
     fn rank_of(&self, name: &str) -> f32 {
@@ -716,14 +924,17 @@ impl<A: Clone> Engine<A> {
             rows.extend(desync::FAKE_NAMES.iter().filter_map(|n| self.name_rank.get(n).filter(|r| r.0 > 0).map(|r| (format!("{NAME}{n}"), format!("{}\t{}\t{}", desync::POOLED.name, r.0, r.1)))));
             let mut names: Vec<(&String, &&str)> = self.site_names.iter().collect();
             names.sort();
-            rows.extend(names.into_iter().map(|(h, n)| (format!("{SITE_NAME}{h}"), format!("{n}\t0\t0"))));
+            rows.extend(names.into_iter().map(|(h, n)| (format!("{SITE_NAME}{h}"), format!("{n}\t{}\t0", self.names.proven(h, n) as u8))));
+            rows.extend(self.names.rows().into_iter().map(|(at, n, proven)| (format!("{SITE_NAME}{at}"), format!("{n}\t{}\t0", proven as u8))));
             rows.extend(self.nodes.by_age().into_iter().filter(|(_, m)| m.ok >= NODE_TRUST).map(|(h, m)| (h.clone(), format!("{}\t{}\t{}", list[m.idx % list.len()].name, m.ok, m.fails))));
         }
         rows.extend(self.quic_memory_lines());
+        rows.extend(self.quic_site_lines());
         let mut udp = self.udp_memory_lines();
         udp.sort();
         rows.extend(udp);
-        rows.iter().map(|(h, rest)| format!("{h}\t{rest}\n")).collect()
+        let kept = self.kept.iter().map(|l| format!("{l}\n"));
+        kept.chain(rows.iter().map(|(h, rest)| format!("{h}\t{rest}\n"))).collect()
     }
 
     pub fn load_memory(&mut self, text: &str) -> usize {
@@ -742,13 +953,22 @@ impl<A: Clone> Engine<A> {
                 n += self.udp_load(f[0], f[1], ok, fails) as usize;
                 continue;
             }
+            if self.quic_site_load(f[0], f[1]) {
+                continue;
+            }
             if f[1].starts_with("quic-") {
                 n += self.quic_load(f[0], f[1], ok, fails) as usize;
                 continue;
             }
+            if matches!(self.mode, Mode::Fixed(_)) {
+                if self.kept.len() < 2 * store::LIMIT {
+                    self.kept.push(line.to_string());
+                }
+                continue;
+            }
             if let Some(h) = f[0].strip_prefix(SITE_NAME) {
                 if let Some(n) = desync::FAKE_NAMES.iter().find(|n| **n == f[1]) {
-                    if self.site_names.len() < MAX_MEMORY {
+                    if !self.names.load(h, n, ok > 0) && self.site_names.len() < MAX_MEMORY {
                         self.site_names.insert(h.to_string(), n);
                     }
                 }
@@ -795,16 +1015,21 @@ impl<A: Clone> Engine<A> {
 
     fn settle(&mut self, p: Pending, outcome: Outcome) {
         if p.tech == PROBE {
-            if let Some(d) = self.recent.iter_mut().rev().find(|d| d.id == p.id) {
-                d.outcome = Some(outcome);
+            self.set_outcome(p.id, outcome, 0);
+            if self.usual_network(p.src, p.since) {
+                self.probe_result(&p, outcome);
             }
-            self.probe_result(&p, outcome);
             return;
         }
+        self.tally(&p, outcome, "");
+        self.learn(p, outcome);
+    }
+
+    fn tally(&mut self, p: &Pending, outcome: Outcome, extra: &str) {
         if p.bg {
             if self.notes.len() < 1000 {
                 let what = if outcome == Outcome::Answered { "сервер ответил" } else { "нет ответа" };
-                self.notes.push(format!("проверка самоподстройки: {} — приём {}, {what}", p.host.as_deref().unwrap_or("без имени"), p.tech));
+                self.notes.push(format!("проверка самоподстройки: {} — приём {}, {what}{extra}", p.host.as_deref().unwrap_or("без имени"), p.tech));
             }
         } else {
             match outcome {
@@ -821,13 +1046,36 @@ impl<A: Clone> Engine<A> {
                 Outcome::Frozen => t.frozen += 1,
             }
         }
-        if let Some(d) = self.recent.iter_mut().rev().find(|d| d.id == p.id) {
-            d.outcome = Some(outcome);
+        self.set_outcome(p.id, outcome, 0);
+    }
+
+    fn learn(&mut self, p: Pending, outcome: Outcome) {
+        if !self.usual_network(p.src, p.since) {
+            return;
+        }
+        if outcome == Outcome::Answered {
+            self.quic_seen_alive(p.since);
+        }
+        if !p.tech.starts_with("quic-") {
+            self.video_tcp_vote(&p, outcome);
+        }
+        if desync::is_video(p.tech) {
+            return;
         }
         let rescue = p.host.as_deref().is_some_and(|h| self.fail_log.get(h).is_some_and(|l| l.iter().any(|e| e.1 != p.tech)));
         let failed_before = p.host.as_deref().is_some_and(|h| self.fail_log.get(h).is_some_and(|l| !l.is_empty()));
         if let Some(h) = p.host.as_deref().filter(|_| !p.tech.starts_with("quic-")) {
             self.note_outcome(h, p.tech, p.since, outcome, !p.bg);
+        }
+        if let (true, Some(h), Some(ip), Some(name)) = (p.swap, &p.host, &p.node, p.fname) {
+            match outcome {
+                Outcome::Answered => self.swap_answered(h, ip, name),
+                Outcome::Frozen => {}
+                _ => {
+                    self.swap_missed(h, ip, name, p.since);
+                    return;
+                }
+            }
         }
         if p.tech.starts_with("quic-") {
             self.quic_learn(&p, outcome);
@@ -847,16 +1095,20 @@ impl<A: Clone> Engine<A> {
             let next = cur.map(|c| self.next_idx(h, c, list));
             let pooled = cur.is_some_and(|c| list[c].pooled);
             let mut name_hold = false;
-            if let (true, Some(name)) = (pooled, p.fname) {
+            if let (true, Some(name)) = (pooled && !p.swap, p.fname) {
                 if failed_before && outcome != Outcome::Frozen {
                     let r = self.name_rank.entry(name).or_default();
                     if outcome == Outcome::Answered {
+                        self.names.credit(h, name);
                         r.0 = r.0.saturating_add(1);
                     } else {
                         r.1 = r.1.saturating_add(1);
                     }
                 }
                 match outcome {
+                    Outcome::Answered if !failed_before && name == desync::FAKE_NAMES[0] && !self.site_names.contains_key(h.as_str()) => {
+                        self.tried_names.remove(h.as_str());
+                    }
                     Outcome::Answered => {
                         if self.site_names.len() >= MAX_MEMORY && !self.site_names.contains_key(h.as_str()) {
                             self.site_names.clear();
@@ -950,6 +1202,9 @@ impl<A: Clone> Engine<A> {
                 f.hops = Some(packet::hops(t.ttl));
                 f.srv_isn = Some(t.seq);
             }
+            if let Some(ws) = &self.ws {
+                ws.syn_ack(raw);
+            }
             return;
         }
         let outcome = if t.has(RST) {
@@ -962,8 +1217,8 @@ impl<A: Clone> Engine<A> {
                 return;
             }
         };
-        let _ = now;
         if let Some(p) = self.pending.remove(&key) {
+            let Some(p) = self.hold_none(key, p, outcome, now) else { return };
             if outcome == Outcome::Reset && !p.bg && p.tech != PROBE {
                 self.classify_reset(&key, &p, t.ttl);
             }
@@ -1004,6 +1259,12 @@ impl<A: Clone> Engine<A> {
     }
 
     fn record(&mut self, host: &Option<String>, owner: &Option<Owner>, handled: bool, why: &'static str, technique: Option<&'static str>) -> u64 {
+        let id = self.remember(host, owner, handled, why, technique);
+        self.trace_note(id, host, owner, handled, why, technique);
+        id
+    }
+
+    fn remember(&mut self, host: &Option<String>, owner: &Option<Owner>, handled: bool, why: &'static str, technique: Option<&'static str>) -> u64 {
         self.next_id += 1;
         let id = self.next_id;
         if !self.track {
@@ -1059,11 +1320,38 @@ impl<A: Clone> Engine<A> {
     }
 
     pub fn handle(&mut self, raw: &[u8], meta: A, now: Instant) -> Action<A> {
+        let Some(ws) = self.ws.clone().filter(|_| !packet::is_udp(raw)) else { return self.route(raw, meta, now) };
+        let act = self.route(raw, meta.clone(), now);
+        let Some(t) = packet::parse(raw).filter(|t| !t.has(SYN)) else { return act };
+        let Some(rule) = ws.note(&t, now) else { return act };
+        match act {
+            Action::Pass if rule.window(t.win) != t.win => Action::Send(vec![(packet::with_window(raw, rule.window(t.win)), meta)]),
+            Action::Send(mut out) => {
+                for (p, _) in out.iter_mut() {
+                    ws.dress(p, Some(rule));
+                }
+                Action::Send(out)
+            }
+            other => other,
+        }
+    }
+
+    fn route(&mut self, raw: &[u8], meta: A, now: Instant) -> Action<A> {
         if packet::is_udp(raw) {
             return self.handle_udp(raw, meta, now);
         }
         let Some(t) = packet::parse(raw) else { return Action::Pass };
         let key = (t.src, t.sport, t.dst, t.dport);
+        if !self.ws_held.is_empty() && self.ws_held.contains_key(&key) {
+            if t.has(SYN) || t.has(FIN) || t.has(RST) {
+                self.ws_held.remove(&key);
+            } else {
+                return if t.payload().is_empty() { Action::Pass } else { Action::Drop };
+            }
+        }
+        if !self.unsure.is_empty() && self.unsure.contains_key(&key) {
+            self.none_out(&key, t.seq, t.ack, t.payload().len() as u32, t.has(FIN) || t.has(RST), now);
+        }
         if self.forward && t.flags & 0x10 != 0 {
             let answered = self.pending.get(&key).and_then(|p| p.ack0).is_some_and(|a| (t.ack.wrapping_sub(a) as i32) > 0);
             if answered {
@@ -1077,7 +1365,9 @@ impl<A: Clone> Engine<A> {
                 f.last = now;
             }
             self.watch_out(&key, t.seq, t.ack, t.payload().len() as u32 + 1, now);
-            return Action::Pass;
+            if self.flows.get(&key).and_then(|f| f.watch.as_ref()).is_some_and(|w| !w.late()) {
+                return Action::Pass;
+            }
         }
         if t.has(RST) || t.has(FIN) {
             return match self.flows.remove(&key).map(|f| f.stage) {
@@ -1094,7 +1384,11 @@ impl<A: Clone> Engine<A> {
             if self.flows.len() >= MAX_FLOWS {
                 self.evict(now);
             }
-            self.flows.insert(key, Flow { isn: Some(t.seq), stage: Stage::Fresh, last: now, hops: None, srv_isn: None, watch: None, sent: None, redo: None, resent: 0, wscale: packet::wscale(&t), wss: 0 });
+            self.flows.insert(key, Flow { isn: Some(t.seq), stage: Stage::Fresh, last: now, hops: None, srv_isn: None, watch: None, sent: None, redo: None, cut: None, resent: 0, wscale: packet::wscale(&t), wss: 0 });
+            self.note_try(&t, now);
+            if let Some(p) = self.ws_syn(&t, now) {
+                return Action::Send(vec![(p, meta)]);
+            }
             return Action::Pass;
         }
         let data = t.payload();
@@ -1114,7 +1408,7 @@ impl<A: Clone> Engine<A> {
             if self.flows.len() >= MAX_FLOWS {
                 self.evict(now);
             }
-            self.flows.insert(key, Flow { isn: None, stage: Stage::Fresh, last: now, hops: None, srv_isn: None, watch: None, sent: None, redo: None, resent: 0, wscale: None, wss: 0 });
+            self.flows.insert(key, Flow { isn: None, stage: Stage::Fresh, last: now, hops: None, srv_isn: None, watch: None, sent: None, redo: None, cut: None, resent: 0, wscale: None, wss: 0 });
         }
         let flow = self.flows.get_mut(&key).unwrap();
         flow.last = now;
@@ -1128,10 +1422,18 @@ impl<A: Clone> Engine<A> {
                 if let Some(f) = self.flows.get_mut(&key) {
                     f.wss = 0;
                 }
-                if data.len() > 1 {
-                    self.watch_out(&key, t.seq, t.ack, data.len() as u32, now);
+                let (seq, ack, len) = (t.seq, t.ack, data.len() as u32);
+                if len > 1 {
+                    self.watch_out(&key, seq, ack, len, now);
                 }
-                Action::Pass
+                let again = self.flows.get_mut(&key).filter(|f| f.resent < RESEND_MAX);
+                match again.and_then(|f| f.cut?.apply(raw).inspect(|_| f.resent += 1)) {
+                    Some(parts) => {
+                        self.stats.resent += 1;
+                        Action::Send(parts.into_iter().map(|p| (p, meta.clone())).collect())
+                    }
+                    None => Action::Pass,
+                }
             }
             Stage::Fresh => {
                 let start = flow.isn.is_none_or(|isn| t.seq == isn.wrapping_add(1));
@@ -1141,6 +1443,7 @@ impl<A: Clone> Engine<A> {
                 if !tls_port || !tls::is_client_hello(data) {
                     return self.handle_plain(raw, meta, now);
                 }
+                self.note_hello(&key, crate::vtries::Hello::Seen, now);
                 let Some(need) = tls::record_len(data).filter(|n| *n <= MAX_REASM) else { return Action::Pass };
                 if data.len() >= need {
                     return self.decide(&data[..need], vec![(packet::fixed(raw), meta)], now);
@@ -1197,14 +1500,26 @@ impl<A: Clone> Engine<A> {
     fn redo(&mut self, key: &Key, tech: &'static str, hello: &[u8], held: Vec<(Vec<u8>, A)>) -> Action<A> {
         let raw0 = held[0].0.clone();
         let Some(first) = packet::parse(&raw0) else { return Action::Send(held) };
-        let technique = desync::technique(tech).unwrap_or(desync::GENERAL);
+        let technique = desync::by_name(tech);
+        if technique.multi {
+            let data = joined(&held);
+            let Some(out) = desync::multi_disorder(&first, &data, hello, &technique, &mut *self.rnd) else { return Action::Send(held) };
+            self.stats.resent += 1;
+            return Action::Send(out.packets.into_iter().map(|p| (packet::with_ip_id(&p, 0), held[0].1.clone())).collect());
+        }
         let hops = self.flows.get(key).and_then(|f| f.hops);
         let host = tls::sni(hello);
         let Some(out) = self.plan(&first, hello, &technique, hops, host.as_deref()).0 else { return Action::Send(held) };
         self.stats.resent += 1;
         let meta = held[0].1.clone();
         let mut sends: Vec<(Vec<u8>, A)> = out.packets.into_iter().map(|p| (p, meta.clone())).collect();
-        sends.extend(held.into_iter().skip(1));
+        let cut = self.flows.get(key).and_then(|f| f.cut);
+        for (raw, m) in held.into_iter().skip(1) {
+            match cut.and_then(|c| c.apply(&raw)) {
+                Some(parts) => sends.extend(parts.into_iter().map(|p| (p, m.clone()))),
+                None => sends.push((raw, m)),
+            }
+        }
         Action::Send(sends)
     }
 
@@ -1227,7 +1542,7 @@ impl<A: Clone> Engine<A> {
             return Action::Pass;
         }
         let host = if http { profiles::http_host(data) } else { None };
-        let owner = self.owner_of(t.src, t.sport, t.dst, t.dport, now);
+        let owner = self.owner_of(t.src, t.sport, t.dst, t.dport, false, now);
         let (wanted, why) = if http {
             let (w, why, _) = self.verdict(host.as_deref(), &t.dst, 80, false, &owner);
             (w, why)
@@ -1278,13 +1593,20 @@ impl<A: Clone> Engine<A> {
     }
 
     fn decide(&mut self, hello: &[u8], held: Vec<(Vec<u8>, A)>, now: Instant) -> Action<A> {
+        self.decide_now(hello, held, true, now)
+    }
+
+    fn decide_now(&mut self, hello: &[u8], held: Vec<(Vec<u8>, A)>, may_hold: bool, now: Instant) -> Action<A> {
         let single = held.len() == 1;
         let parts = held.len();
         let first_raw = held[0].0.clone();
         let first = packet::parse(&first_raw).expect("held packets are parsed");
         let host = tls::sni(hello);
+        if first.dport == 443 {
+            self.note_server(host.as_deref(), first.dst);
+        }
         let by_port = !self.forward && self.bg_ports.contains(&first.sport);
-        let found = if by_port { None } else { self.owner_of(first.src, first.sport, first.dst, first.dport, now) };
+        let found = if by_port { None } else { self.owner_of(first.src, first.sport, first.dst, first.dport, false, now) };
         let own = !self.forward && found.as_ref().is_some_and(|o| o.pid == std::process::id());
         let bg = by_port || own;
         let owner = if bg { Some(Owner { pid: std::process::id(), name: Some(BG_APP.to_string()), source: Source::Table }) } else { found };
@@ -1297,9 +1619,28 @@ impl<A: Clone> Engine<A> {
         }
         let tech = self.choose(host.as_deref(), Some(&first.dst));
         let key = (first.src, first.sport, first.dst, first.dport);
+        if let Some(t) = self.tries.as_ref().filter(|_| bg) {
+            t.own(&key);
+        }
         let who = Self::who(&host, &owner);
         let forced = !bg && first.dport == 443 && host.as_deref().is_some_and(|h| self.warp.as_ref().is_some_and(|w| w.forced(h)));
         let (wanted, tech) = if forced { (true, desync::WARP) } else { (wanted, tech) };
+        let video = self.ws_for(host.as_deref(), &key).filter(|_| wanted && !bg && !forced);
+        let tech = video.as_ref().map(|ws| ws.tech()).unwrap_or(tech);
+        if let Some(ws) = self.ws.as_ref().filter(|_| video.is_none() && wanted && !bg && key.2.is_ipv4() && host.as_deref().is_some_and(crate::ws::is_server)) {
+            ws.learn(&first.dst, now);
+        }
+        if let Some(ws) = &video {
+            ws.learn(&first.dst, now);
+            if may_hold && self.ws_may_reset(ws, &key) {
+                let host = host.clone().unwrap_or_default();
+                self.ws_held.insert(key, WsHeld { hello: hello.to_vec(), held, host, since: now });
+                return Action::Hold;
+            }
+        }
+        if let Some(ws) = self.ws.as_ref().filter(|_| !bg && first.dport == 443) {
+            ws.note_hello(&key, video.is_some() || host.as_deref().is_some_and(crate::ws::is_server));
+        }
         if wanted && !bg && tech.name == desync::WARP.name {
             if let Some(w) = self.warp.clone() {
                 w.want(now);
@@ -1316,26 +1657,34 @@ impl<A: Clone> Engine<A> {
         if wanted && tech.name == desync::NONE.name {
             let id = self.record(&host, &owner, true, why, Some(tech.name));
             self.mark_parts(id, parts);
+            self.note_hello(&key, crate::vtries::Hello::Plain, now);
             self.note(format!("пропущен как есть {who}: {why}, приём {}", tech.name));
             if !bg {
                 self.stats.by_tech.entry(tech.name).or_default().used += 1;
             }
             if first.dport == 443 {
-                self.pending.insert(key, Pending { host: host.clone(), tech: tech.name, since: now, id, ack0: Some(first.ack), dcid: None, bg, node: Some(first.dst), fname: None });
+                self.pending.insert(key, Pending { host: host.clone(), tech: tech.name, since: now, id, ack0: Some(first.ack), dcid: None, bg, node: Some(first.dst), fname: None, swap: false, src: Some(key.0) });
                 if !bg {
-                    self.start_watch(&key, &host, tech.name, id, first.dst, first.seq.wrapping_add(hello.len() as u32), now);
+                    self.start_watch(&key, &host, tech.name, None, id, first.dst, first.seq.wrapping_add(hello.len() as u32), now);
                 }
             }
             return if single { Action::Pass } else { Action::Send(held) };
         }
         let hops = self.flows.get(&key).and_then(|f| f.hops);
-        let (plan, fname) = if wanted { self.plan(&first, hello, &tech, hops, host.as_deref()) } else { (None, None) };
+        let (plan, fname) = if !wanted {
+            (None, None)
+        } else if tech.multi {
+            (desync::multi_disorder(&first, &joined(&held), hello, &tech, &mut *self.rnd), None)
+        } else {
+            self.plan(&first, hello, &tech, hops, host.as_deref())
+        };
+        let (fname, swap) = fname.map_or((None, false), |(n, s)| (Some(n), s));
         let Some(out) = plan else {
             self.stats.skipped += 1;
             let id = self.record(&host, &owner, false, why, None);
             self.note(format!("пропущен {who}: {why}"));
             if self.autolist && !wanted && first.dport == 443 && host.is_some() && why == "сайта нет в списке" {
-                self.pending.insert(key, Pending { host: host.clone(), tech: PROBE, since: now, id, ack0: Some(first.ack), dcid: None, bg: false, node: None, fname: None });
+                self.pending.insert(key, Pending { host: host.clone(), tech: PROBE, since: now, id, ack0: Some(first.ack), dcid: None, bg: false, node: None, fname: None, swap: false, src: Some(key.0) });
             }
             return if single { Action::Pass } else { Action::Send(held) };
         };
@@ -1344,6 +1693,7 @@ impl<A: Clone> Engine<A> {
         if let Some(f) = self.flows.get_mut(&key) {
             f.sent = Some((first.seq, tech.name));
         }
+        self.note_hello(&key, crate::vtries::Hello::Treated, now);
         match out.fallback {
             Some(f) => self.note(format!("обработан {who}: {why}, приём {}, запасной {f}", tech.name)),
             None => self.note(format!("обработан {who}: {why}, приём {}", tech.name)),
@@ -1353,13 +1703,22 @@ impl<A: Clone> Engine<A> {
             self.stats.by_tech.entry(tech.name).or_default().used += 1;
         }
         if first.dport == 443 {
-            self.pending.insert(key, Pending { host: host.clone(), tech: tech.name, since: now, id, ack0: Some(first.ack), dcid: None, bg, node: Some(first.dst), fname });
+            self.pending.insert(key, Pending { host: host.clone(), tech: tech.name, since: now, id, ack0: Some(first.ack), dcid: None, bg, node: Some(first.dst), fname, swap, src: Some(key.0) });
             if !bg {
-                self.start_watch(&key, &host, tech.name, id, first.dst, first.seq.wrapping_add(hello.len() as u32), now);
+                self.start_watch(&key, &host, tech.name, fname, id, first.dst, first.seq.wrapping_add(hello.len() as u32), now);
             }
         }
         if let Some(n) = fname {
             self.note(format!("имя в фейке {who}: {n}"));
+        }
+        let first_len = first.payload().len();
+        let late = !tech.multi && tls::sni_range(hello).is_some_and(|(at, _)| at >= first_len);
+        let cut = tech.late_cut(hello, first_len).map(|pos| Cut { seq: first.seq.wrapping_add(pos as u32), zero: zero && !self.forward });
+        if let Some(f) = self.flows.get_mut(&key) {
+            f.cut = cut;
+        }
+        if late && !bg {
+            self.stats.name_late += 1;
         }
         if first.ts.is_none() {
             self.stats.no_ts += 1;
@@ -1385,16 +1744,27 @@ impl<A: Clone> Engine<A> {
         }
         let mut sends: Vec<(Vec<u8>, A)> = packets.into_iter().map(|p| (p, meta.clone())).collect();
         let mut ip_id = out.next_ip_id;
-        for (raw, m) in held.into_iter().skip(1) {
+        let rest = if tech.multi { held.len() } else { 1 };
+        let keep = first.v6 || (zero && (!self.forward || cut.is_none()));
+        for (raw, m) in held.into_iter().skip(rest) {
             let raw = match small {
                 Some(w) => packet::with_window(&raw, w),
                 None => raw,
             };
-            if first.v6 || zero {
-                sends.push((raw, m));
-            } else {
-                sends.push((packet::with_ip_id(&raw, ip_id), m));
-                ip_id = desync::next_ip_id(ip_id);
+            let parts = match cut.and_then(|c| c.apply(&raw)) {
+                Some(parts) => {
+                    self.stats.name_cut += !bg as u64;
+                    parts.to_vec()
+                }
+                None => vec![raw],
+            };
+            for raw in parts {
+                if keep {
+                    sends.push((raw, m.clone()));
+                } else {
+                    sends.push((packet::with_ip_id(&raw, ip_id), m.clone()));
+                    ip_id = desync::next_ip_id(ip_id);
+                }
             }
         }
         if tech.pause_ms > 0 && out.fakes > 0 && out.fakes < sends.len() && self.delayed.len() < MAX_FLOWS {
@@ -1414,8 +1784,16 @@ impl<A: Clone> Engine<A> {
                 true
             }
         });
+        for key in self.ws.as_ref().map(|ws| ws.take_answered()).unwrap_or_default() {
+            if let Some(p) = self.pending.remove(&key) {
+                self.settle(p, Outcome::Answered);
+            }
+        }
+        due.extend(self.ws_release(now));
         let mut quic_out = self.expire_quic(now);
         self.expire_udp(now);
+        self.expire_unsure(now);
+        self.names.expire(now);
         let late: Vec<Key> = self.pending.iter().filter(|(_, p)| now.duration_since(p.since) >= SILENT).map(|(k, _)| *k).collect();
         for k in late {
             if let Some(p) = self.pending.remove(&k) {
@@ -1441,6 +1819,7 @@ impl<A: Clone> Engine<A> {
         }
         out.append(&mut quic_out);
         due.append(&mut out);
+        self.ws_dress(&mut due);
         due
     }
 
@@ -1461,7 +1840,9 @@ impl<A: Clone> Engine<A> {
                 out.extend(held);
             }
         }
+        out.extend(self.ws_held.drain().flat_map(|(_, w)| w.held));
         out.extend(self.drain_quic());
+        self.ws_dress(&mut out);
         out
     }
 }

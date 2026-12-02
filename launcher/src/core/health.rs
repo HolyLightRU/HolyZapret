@@ -108,7 +108,9 @@ pub fn auto_pick(
     let gf = super::gamefilter::load(paths);
     let results = std::sync::Mutex::new(Vec::new());
     let end = std::sync::Mutex::new(None);
-    picker::run(paths.clone(), list, targets.clone(), gf, Vec::new(), cancel, |e| match e {
+    let control = std::sync::Mutex::new(None);
+    picker::run(paths.clone(), list, targets.clone(), gf, Vec::new(), false, cancel, |e| match e {
+        Event::Control(c) => *control.lock().unwrap() = Some(c),
         Event::Done(o) => results.lock().unwrap().push(o),
         Event::Finished { cancelled, restore } => *end.lock().unwrap() = Some((cancelled, restore)),
         Event::Failed(e) => *end.lock().unwrap() = Some((true, Some(Err(e)))),
@@ -120,7 +122,8 @@ pub fn auto_pick(
         Some((true, Some(Err(e)))) => anyhow::bail!("{e}"),
         _ => anyhow::bail!("подбор отменён: компьютером снова пользуются"),
     }
-    Ok(picker::choose(&targets, &results.into_inner().unwrap(), current.map(|c| c.path.as_path())))
+    let control = control.into_inner().unwrap();
+    Ok(picker::choose(&targets, &results.into_inner().unwrap(), current.map(|c| c.path.as_path()), control.as_ref()))
 }
 
 #[cfg(test)]

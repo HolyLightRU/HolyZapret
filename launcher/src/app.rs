@@ -7,9 +7,13 @@ mod home_ray;
 mod lists_tab;
 mod phone_tab;
 mod picker_tab;
+mod problem_ui;
+mod video_ui;
 mod ray_ui;
+mod removal_ui;
 mod rules_ui;
 mod share_ui;
+mod spot_ui;
 mod sites_tab;
 mod tools_tab;
 mod unpack_ui;
@@ -39,6 +43,7 @@ use theme::{CYAN, GREEN, PINK, RED, YELLOW};
 const TOAST_LIFE: f64 = 4.5;
 
 enum AfterWarp {
+    Video,
     Pick { full: bool },
     Sites,
     SiteRecheck(Vec<String>),
@@ -58,7 +63,7 @@ enum Msg {
     SitesDone,
     Diag(Vec<Finding>),
     CheckChanged,
-    Version(Result<UpdateRelease, String>),
+    Version(bool, Result<UpdateRelease, String>),
     Found(Result<Found, String>),
     Pick(picker::Event),
     Rules(crate::core::rules::Event),
@@ -78,6 +83,8 @@ enum Msg {
     AutoPick(bool, String),
     Relocated(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf),
     Unpacked(Result<(std::path::PathBuf, std::path::PathBuf, bool), String>),
+    Removal(removal_ui::Event),
+    Stopped(Result<String, String>),
     Done,
 }
 
@@ -120,6 +127,7 @@ fn auto_repick_now(p: &Paths, current: Option<&str>, tx: &Sender<Msg>, ctx: &egu
         },
         Ok(crate::core::picker::Choice::Keep(Some(name))) => format!("Автоподбор: лучше «{name}» в быстром наборе нет, оставил её"),
         Ok(crate::core::picker::Choice::Keep(None)) => "Автоподбор не нашёл рабочего приёма. Попробуйте полный подбор".into(),
+        Ok(crate::core::picker::Choice::Unstable) => "Автоподбор: сеть работала нестабильно, результатам нельзя доверять. Приём оставил прежним".into(),
         Ok(crate::core::picker::Choice::NoBlocks) => "Автоподбор: без обхода всё открывается, приём оставил прежним".into(),
         Err(e) => format!("Автоподбор остановлен: {e}"),
     };
@@ -295,6 +303,8 @@ pub struct App {
     sites_announce: Option<&'static str>,
     sites_retry: u8,
     home: home_ray::RayHome,
+    problem: problem_ui::ProblemState,
+    video: video_ui::VideoState,
     wizard: wizard::WizardState,
     wizard_done: bool,
     autostart: Option<bool>,
@@ -317,6 +327,7 @@ pub struct App {
     crash_seen: bool,
     local_version: Option<String>,
     remote_version: Option<String>,
+    test_updates: bool,
     remote_release: Option<UpdateRelease>,
     version_error: Option<String>,
     close_to_tray: bool,
@@ -346,10 +357,13 @@ pub struct App {
     old_folder: Option<std::path::PathBuf>,
     reinstall_later: bool,
     quit_later: bool,
+    leave: Option<removal_ui::Leave>,
+    removal: removal_ui::RemovalUi,
     unpack: Option<unpack_ui::UnpackState>,
     share: share_ui::ShareState,
     update: update_ui::UpdateUi,
     phone: phone_tab::PhoneState,
+    spot: spot_ui::SpotState,
     window_ready: bool,
     tray: bool,
     tx: Sender<Msg>,
@@ -433,6 +447,8 @@ impl App {
             sites_announce: None,
             sites_retry: 0,
             home: Default::default(),
+            problem: Default::default(),
+            video: Default::default(),
             wizard: Default::default(),
             wizard_done: saved.wizard_done,
             autostart: None,
@@ -458,6 +474,7 @@ impl App {
             crash_seen: false,
             local_version,
             remote_version: None,
+            test_updates: settings::test_updates(),
             remote_release: None,
             version_error: None,
             close_to_tray: saved.close_to_tray && tray,
@@ -487,10 +504,13 @@ impl App {
             old_folder: None,
             reinstall_later: false,
             quit_later: false,
+            leave: None,
+            removal: Default::default(),
             unpack: None,
             share: Default::default(),
             update: Default::default(),
             phone: Default::default(),
+            spot: Default::default(),
             window_ready: false,
             tray,
             tx,
@@ -559,7 +579,7 @@ impl App {
         app.refresh(&cc.egui_ctx);
         let current = env!("CARGO_PKG_VERSION");
         match settings::seen_version().or_else(|| app.wizard_done.then(|| "0".to_string())) {
-            _ if crate::core::TEST_BUILD || app.paths.is_none() => {}
+            _ if crate::core::LOCAL_BUILD || app.paths.is_none() => {}
             None => settings::set_seen_version(current),
             Some(seen) if selfupdate::is_newer(&seen, current) => {
                 let (tx, ctx) = (app.tx.clone(), cc.egui_ctx.clone());
@@ -644,17 +664,14 @@ impl App {
     fn update_available(&self) -> Option<String> {
         let r = self.remote_version.as_ref()?;
         let l = self.local_version.clone().unwrap_or_default();
-        if crate::core::TEST_BUILD {
-            return (!selfupdate::is_newer(r, &l)).then(|| r.clone());
-        }
-        selfupdate::is_newer(&l, r).then(|| r.clone())
+        selfupdate::offered(&l, r, crate::core::TEST_BUILD).then(|| r.clone())
     }
 
     fn check_version(&self, ctx: &egui::Context) {
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (tx, ctx, test) = (self.tx.clone(), ctx.clone(), self.test_updates);
         std::thread::spawn(move || {
-            let r = selfupdate::latest().map_err(|e| e.to_string());
-            let _ = tx.send(Msg::Version(r));
+            let r = selfupdate::latest(test).map_err(|e| e.to_string());
+            let _ = tx.send(Msg::Version(test, r));
             ctx.request_repaint();
         });
     }
@@ -765,7 +782,7 @@ impl App {
                     if let Some((l, m)) = self.picker.on_event(e) {
                         self.toast(ctx, l, m);
                     }
-                    if completed {
+                    if completed && !self.picker.spoiled() {
                         let snap = self.picker.snapshot();
                         if !snap.scores.is_empty() {
                             if let Err(e) = crate::core::pickstore::save(&snap) {
@@ -796,6 +813,7 @@ impl App {
                 Msg::Updated => {
                     self.update.running = false;
                     self.update.open = false;
+                    self.update.back = update_ui::Back::No;
                     self.local_version = self.paths.as_ref().and_then(update::local_version);
                     self.rescan();
                 }
@@ -820,6 +838,8 @@ impl App {
                         Err(e) => self.toast(ctx, Lvl::Err, format!("Папка перенесена в {}, но новый лаунчер не запустился: {e}", root.display())),
                     }
                 }
+                Msg::Removal(e) => self.on_removal(e),
+                Msg::Stopped(r) => self.on_stopped(r),
                 Msg::Unpacked(r) => self.on_unpacked(ctx, r),
                 Msg::AutoPick(started, text) => {
                     self.busy = started;
@@ -869,12 +889,15 @@ impl App {
                     self.refresh(ctx);
                     self.open_wizard();
                 }
-                Msg::Version(Ok(v)) => {
+                Msg::Version(test, _) if test != self.test_updates => {}
+                Msg::Version(_, Ok(v)) => {
+                    self.left_test_channel(Ok(&v));
                     self.version_error = None;
                     self.remote_version = Some(v.version.clone());
                     self.remote_release = Some(v);
                 }
-                Msg::Version(Err(e)) => {
+                Msg::Version(_, Err(e)) => {
+                    self.left_test_channel(Err(&e));
                     self.note(Lvl::Err, format!("Проверка версии: {e}"));
                     self.version_error = Some(e);
                 }
@@ -927,6 +950,7 @@ impl App {
     }
 
     pub(super) fn request_quit(&mut self, ctx: &egui::Context) {
+        self.video_abort();
         if !self.working() {
             tray::exit();
         }
@@ -1058,10 +1082,9 @@ impl App {
         }
         ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
             ui.add_space(6.0);
-            if let Some(r) = self.update_available().filter(|_| self.paths.is_some()) {
-                let offer = if crate::core::TEST_BUILD { format!("Есть релиз {r}") } else { format!("Доступна {r}") };
-                let text = self.update.status().unwrap_or(offer);
-                let tip = if crate::core::TEST_BUILD { "Перейти с тестовой сборки на релиз" } else { "Обновить HolyZapret" };
+            let offer = self.update_available().filter(|_| self.paths.is_some()).map(|r| format!("Доступна {r}"));
+            if let Some(text) = self.update.status().or(offer) {
+                let tip = if self.update.running { "Показать, как идёт обновление" } else { "Обновить HolyZapret" };
                 let chip = theme::chip(ui, &text, YELLOW).interact(egui::Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).on_hover_text(tip);
                 if chip.clicked() {
                     self.open_update();
@@ -1235,7 +1258,10 @@ impl App {
         self.health_card(ui, ctx);
         self.hero(ui, ctx);
         ui.add_space(2.0);
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.ray_home(ui, ctx));
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.problem_card(ui, ctx);
+            self.ray_home(ui, ctx);
+        });
     }
 
     fn log_tab(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -1491,18 +1517,16 @@ impl eframe::App for App {
         let ctx = ui.ctx().clone();
         self.setup_window(frame);
         self.poll(&ctx);
+        self.problem_poll(&ctx);
+        self.video_poll(&ctx);
         self.fly_update(&ctx);
         self.reinstall_if_waiting(&ctx);
         if tray::take_phone() && self.paths.is_some() {
             self.tab = Tab::Phone;
         }
-        tray::set_working(self.working());
+        tray::set_working(self.working() || self.video_busy() || self.removal.active());
         if tray::take_quit() {
-            if crate::core::lanproxy::control::running() {
-                self.confirm = Some(confirm::Confirm::QuitSharing);
-            } else {
-                self.request_quit(&ctx);
-            }
+            self.quit(&ctx);
         }
         if self.quit_later {
             if !self.working() {
@@ -1531,17 +1555,17 @@ impl eframe::App for App {
         }
 
         if ctx.input(|i| i.viewport().close_requested()) {
+            if self.removal.done() {
+                tray::exit();
+            }
             if self.close_to_tray {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 if !tray::hide_window() {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
                 }
-            } else if crate::core::lanproxy::control::running() {
+            } else if self.quit_needs_answer() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.confirm = Some(confirm::Confirm::QuitSharing);
-            } else if self.working() {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.request_quit(&ctx);
+                self.quit(&ctx);
             }
         }
 
@@ -1550,7 +1574,7 @@ impl eframe::App for App {
         if self.fly.compact {
             self.flyout_ui(ui, &ctx);
             self.draw_toasts(&ctx);
-            self.ui_busy.store(self.busy || self.picker.running || self.update.running, std::sync::atomic::Ordering::Relaxed);
+            self.ui_busy.store(self.busy || self.picker.running || self.update.running || self.removal.active() || self.leave.is_some(), std::sync::atomic::Ordering::Relaxed);
             return;
         }
 
@@ -1559,8 +1583,10 @@ impl eframe::App for App {
             .frame(Frame::new().fill(Color32::from_black_alpha(14)))
             .show(ui, |ui| {
                 let mut version = self.local_version.clone().unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
-                if crate::core::TEST_BUILD {
+                if crate::core::LOCAL_BUILD {
                     version.push_str(" · тестовая сборка");
+                } else if crate::core::TEST_BUILD {
+                    version.push_str(" · тестовая версия");
                 }
                 title_bar(ui, &ctx, &mut self.sidebar_open, &version)
             });
@@ -1613,14 +1639,18 @@ impl eframe::App for App {
         self.draw_confirm(&ctx);
         self.draw_unpack(&ctx);
         self.draw_share(&ctx);
-        self.draw_update(&ctx);
+        if !self.removal.active() && self.leave.is_none() {
+            self.draw_update(&ctx);
+        }
+        self.draw_removal(&ctx);
+        self.draw_leave(&ctx);
         self.draw_crash(&ctx);
         self.report_dialog(&ctx);
-        if self.confirm.is_none() && self.tab != Tab::Wizard && self.unpack.is_none() {
+        if self.confirm.is_none() && self.tab != Tab::Wizard && self.unpack.is_none() && self.leave.is_none() && !self.removal.active() {
             self.draw_whats_new(&ctx);
         }
         self.popup_update(&ctx);
-        self.ui_busy.store(self.busy || self.picker.running || self.update.running, std::sync::atomic::Ordering::Relaxed);
+        self.ui_busy.store(self.busy || self.picker.running || self.update.running || self.removal.active() || self.leave.is_some(), std::sync::atomic::Ordering::Relaxed);
         let now = Settings {
             advanced: self.advanced,
             close_to_tray: self.close_to_tray,

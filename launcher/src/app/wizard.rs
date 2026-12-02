@@ -286,6 +286,10 @@ impl App {
             Some((None, _)) => banner(ui, GREEN, theme::icon::CHECK, "Обход не нужен", "Без обхода всё и так открывается: службу можно не ставить."),
             Some((Some(_), name)) => banner(ui, GREEN, theme::icon::CHECK, &format!("Лучший вариант: {name}"), "Он и будет включён на следующем шаге."),
             None => {
+                if self.picker.spoiled() {
+                    theme::soft_note(ui, YELLOW, "Во время подбора сеть работала нестабильно, результатам нельзя доверять. Лучше начать подбор ещё раз", None);
+                    ui.add_space(6.0);
+                }
                 theme::row(ui, 40.0, |ui| {
                     ui.add_enabled_ui(!self.busy && self.paths.is_some(), |ui| {
                         if ui.add(theme::Primary("Начать подбор".into())).clicked() {

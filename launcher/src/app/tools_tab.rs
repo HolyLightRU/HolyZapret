@@ -1,4 +1,5 @@
 use super::{App, Msg, Tab, notify, result_msg, send};
+use crate::core::selfupdate;
 use crate::core::gamefilter::{self, GameFilter, Mode};
 use crate::core::hosts;
 use crate::log::Lvl;
@@ -150,12 +151,14 @@ impl App {
         let free = !self.busy && self.paths.is_some();
         let newer = self.update_available();
         let local = self.local_version.clone().unwrap_or_else(|| "?".into());
+        let test = selfupdate::is_test(&local);
+        let can_switch = self.paths.is_some() && !self.update.running && !crate::tray::busy();
+        let mut channel = self.test_updates;
         let (ver_text, ver_color) = match (&newer, &self.remote_version) {
-            (Some(_), _) if self.update.running => (self.update.status().unwrap_or_default(), YELLOW),
-            (Some(r), _) if crate::core::TEST_BUILD => (format!("тестовая сборка, есть релиз {r}"), YELLOW),
+            _ if self.update.running => (self.update.status().unwrap_or_default(), YELLOW),
+            (Some(r), _) if selfupdate::is_test(r) => (format!("доступна тестовая {r}"), YELLOW),
             (Some(r), _) => (format!("доступна новая версия {r}"), YELLOW),
-            (None, Some(r)) if crate::core::TEST_BUILD => (format!("тестовая сборка новее релиза {r}"), YELLOW),
-            (None, None) if crate::core::TEST_BUILD && self.version_error.is_none() => ("тестовая сборка, проверяю релизы…".to_string(), YELLOW),
+            (None, Some(_)) if test && !self.test_updates => ("останется до обычного релиза".to_string(), Color32::from_gray(175)),
             (None, Some(_)) => ("последняя версия".to_string(), Color32::from_gray(175)),
             (None, None) => match &self.version_error {
                 Some(e) => (format!("не удалось проверить: {e}"), RED),
@@ -168,17 +171,11 @@ impl App {
             theme::row(ui, 40.0, |ui| {
                 ui.label(RichText::new(theme::icon::REFRESH).font(theme::icon_font(17.0)).color(CYAN));
                 ui.add_space(4.0);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = 1.0;
-                    ui.label(RichText::new(format!("HolyZapret {local}")).font(theme::semibold(15.0)).strong().color(Color32::WHITE));
-                    ui.label(RichText::new(ver_text).color(ver_color).size(12.5))
-                        .on_hover_text("Скачивает последний релиз с GitHub и обновляет движок, списки и лаунчер");
-                });
+                let roomy = newer.is_none() || ui.available_width() > 560.0;
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if let Some(r) = &newer {
-                        let label = if crate::core::TEST_BUILD { format!("Перейти на релиз {r}") } else { format!("Обновить до {r}") };
+                    if newer.is_some() {
                         ui.add_enabled_ui(free, |ui| {
-                            if ui.add(theme::Primary(label)).clicked() {
+                            if ui.add(theme::Primary("Обновить".into())).on_hover_text("Скачает новую версию с GitHub и обновит движок, списки и лаунчер").clicked() {
                                 update = true;
                             }
                         });
@@ -186,15 +183,42 @@ impl App {
                     if crate::theme::button(ui, "Проверить").clicked() {
                         check = true;
                     }
-                    if crate::theme::button(ui, "★ GitHub")
+                    if roomy
+                        && crate::theme::button(ui, "★ GitHub")
                         .on_hover_text("Исходный код и все релизы. Если HolyZapret помогает, поставьте звезду: так его проще найти другим")
                         .clicked()
                     {
                         ctx.open_url(egui::OpenUrl::new_tab(super::whats_new::REPO));
                     }
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add_space(1.0);
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            ui.label(RichText::new(format!("HolyZapret {local}")).font(theme::semibold(15.0)).strong().color(Color32::WHITE));
+                            if test && roomy {
+                                super::update_ui::test_mark(ui);
+                            }
+                        });
+                        ui.add(egui::Label::new(RichText::new(ver_text).color(ver_color).size(12.5)).truncate());
+                    });
                 });
             });
+            ui.add_space(6.0);
+            theme::setting_row(
+                ui,
+                false,
+                "Получать тестовые версии",
+                "Новое приходит раньше, но возможны ошибки",
+                "Если выключить, лаунчер будет предлагать только обычные версии",
+                &mut channel,
+                can_switch,
+            );
         });
+        if channel != self.test_updates {
+            self.ask_test_channel(ctx, channel);
+        }
         if update {
             self.open_update();
         } else if check {
@@ -234,8 +258,11 @@ impl App {
                 self.flow = flow;
             }
             let mut adv = self.advanced;
-            if theme::setting_row(ui, false, "Продвинутый режим", "Раздел «Списки» и дополнительные поля", "Свои домены и IP, поиск доменов по ссылке, порт и домен Telegram-прокси", &mut adv, true) {
+            if theme::setting_row(ui, false, "Продвинутый режим", "Раздел «Списки», проверка программы и дополнительные поля", "Свои домены и IP, поиск доменов по ссылке, проверка адресов и портов программы в «Диагностике», порт и домен Telegram-прокси", &mut adv, true) {
                 self.advanced = adv;
+                if !adv {
+                    self.check_stop();
+                }
                 if !adv && self.tab == Tab::Lists {
                     self.tab = Tab::Tools;
                 }
@@ -247,6 +274,7 @@ impl App {
         let free = !self.busy && self.paths.is_some();
         let mut hosts = false;
         let mut discord = false;
+        let mut remove = false;
         theme::card(ui, |ui| {
             ui.label(RichText::new("Обслуживание").font(theme::semibold(15.0)).strong());
             ui.add_space(2.0);
@@ -273,12 +301,20 @@ impl App {
                     self.open_wizard();
                 }
             });
-            action_row(ui, false, "Сбросить мои настройки и списки", "Свои домены, IP, правила и настройки вернутся к исходным", true, |ui| {
+            action_row(ui, false, "Сбросить мои настройки и списки", "Свои домены, IP, правила, настройки и подобранные приёмы вернутся к исходным", true, |ui| {
                 if ui.add_enabled(!self.busy, crate::theme::GlassButton::new("Сбросить")).clicked() {
                     self.confirm = Some(super::confirm::Confirm::ResetAll);
                 }
             });
+            action_row(ui, false, "Удалить HolyZapret", "Уберёт службу, драйвер WinDivert и автозапуск", true, |ui| {
+                if ui.add_enabled(free, crate::theme::GlassButton::new("Удалить")).clicked() {
+                    remove = true;
+                }
+            });
         });
+        if remove {
+            self.ask_removal();
+        }
         if hosts {
             self.run_hosts(ctx);
         }

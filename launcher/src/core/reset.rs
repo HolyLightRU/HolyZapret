@@ -53,8 +53,17 @@ pub fn run(paths: &Paths) -> anyhow::Result<usize> {
     }
     super::gamefilter::save(paths, &super::gamefilter::GameFilter::default())?;
     super::pickstore::clear();
+    forget_learned(paths);
     clear_registry();
     Ok(cleared)
+}
+
+fn forget_learned(paths: &Paths) {
+    let _ = super::service::pause_ours(paths);
+    let memory = super::ray::memory_path(paths);
+    for p in [memory.with_file_name(rayoflight::ws::FILE), memory, super::ray::autolist_path(paths)] {
+        let _ = fs::remove_file(p);
+    }
 }
 
 #[cfg(test)]

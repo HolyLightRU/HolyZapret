@@ -5,19 +5,27 @@ pub mod dns;
 pub mod flows;
 pub mod gateway;
 pub mod guard;
+pub mod hotspot;
 pub mod lists;
 pub mod meter;
 pub mod packet;
+pub mod ports;
+pub mod problem;
 pub mod procs;
 pub mod profiles;
 pub mod quic;
+pub mod qwatch;
 pub mod run;
 pub mod svc;
 pub mod sys;
 pub mod tls;
+pub mod tunnel;
+pub mod vtest;
+pub mod vtries;
 pub mod warp;
 pub mod watch;
 pub mod windivert;
+pub mod ws;
 
 #[cfg(test)]
 mod sim;

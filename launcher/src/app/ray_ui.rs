@@ -24,9 +24,11 @@ pub struct RayState {
     live: Option<(ray::Live, Duration)>,
     experiment: String,
     quic: String,
+    video: String,
     auto: bool,
     dns: bool,
     auto_count: usize,
+    no_quic: Vec<String>,
     live_at: Option<Instant>,
     pub(super) icons: HashMap<String, (Option<egui::TextureHandle>, Instant)>,
     windowed: std::collections::HashSet<String>,
@@ -132,13 +134,21 @@ pub(super) fn icon_or_dot(ui: &mut egui::Ui, tex: Option<&egui::TextureHandle>, 
 enum Act {
     Experiment(String),
     Quic(String),
+    Video(String),
     Auto(bool),
     Dns(bool),
     ClearAuto,
+    QuicBack,
     Add(usize, String),
     Remove(usize, String),
     Apply,
     OpenLog,
+}
+
+impl RayState {
+    pub(super) fn recheck(&mut self) {
+        self.checked_at = None;
+    }
 }
 
 impl App {
@@ -153,6 +163,7 @@ impl App {
             if st.quic.is_empty() {
                 st.quic = "general".into();
             }
+            st.video = settings::ray_video();
             st.auto = settings::ray_autolist();
             st.dns = settings::ray_dns();
         }
@@ -168,6 +179,7 @@ impl App {
         st.checked_at = Some(Instant::now());
         if let Some(p) = &self.paths {
             st.auto_count = ray::auto_sites(p).len();
+            st.no_quic = ray::no_quic_sites(p);
         }
         st.service = Some(service::query(service::SERVICE));
         let mut names: Vec<String> = crate::core::procs::names().into_values().map(|n| n.to_lowercase()).filter(|n| !SYSTEM.contains(&n.as_str())).collect();
@@ -256,6 +268,28 @@ impl App {
             if let Some(name) = combo_row(ui, false, "ray_quic", "QUIC", "Как браузер ходит на YouTube и Google по UDP", qhint, &qcur, &ray::QUIC_EXPERIMENTS, &self.ray.quic) {
                 act = Some(Act::Quic(name));
             }
+            if !self.ray.no_quic.is_empty() {
+                let free = !self.busy && !self.problem_busy() && !self.video_busy();
+                theme::row(ui, 32.0, |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.add_enabled(free, theme::GlassButton::new("Вернуть QUIC")).clicked() {
+                            act = Some(Act::QuicBack);
+                        }
+                        ui.add_space(10.0);
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            let text = format!("Без QUIC: {}", self.ray.no_quic.join(", "));
+                            ui.add(egui::Label::new(muted(&text)).truncate());
+                        });
+                    });
+                });
+            }
+            if crate::core::TEST_BUILD {
+                let tip = ray::VIDEO.iter().find(|v| v.0 == self.ray.video).map(|v| v.2).unwrap_or("");
+                let current = ray::video_label(&self.ray.video);
+                if let Some(name) = combo_row(ui, false, "ray_video", "Видео YouTube", "Если сайт открывается, а видео не грузится", tip, current, &ray::VIDEO, &self.ray.video) {
+                    act = Some(Act::Video(name));
+                }
+            }
             let mut auto = self.ray.auto;
             let auto_sub = if self.ray.auto_count > 0 {
                 format!("В автосписке сайтов: {}", self.ray.auto_count)
@@ -341,6 +375,10 @@ impl App {
                 self.ray.auto_count = 0;
                 self.ray.dirty = true;
             }
+            Some(Act::Video(name)) => {
+                self.ray.video = name;
+                self.ray.dirty = true;
+            }
             Some(Act::Quic(name)) => {
                 self.ray.quic = name;
                 self.ray.dirty = true;
@@ -361,12 +399,32 @@ impl App {
                 self.ray.dirty = true;
             }
             Some(Act::Apply) => self.ray_apply(ctx),
+            Some(Act::QuicBack) => self.quic_back(ctx),
             Some(Act::OpenLog) => {
                 if let Some(p) = &self.paths {
                     let _ = std::process::Command::new("notepad.exe").arg(ray::log_path(p)).spawn();
                 }
             }
             None => {}
+        }
+    }
+
+    fn quic_back(&mut self, ctx: &egui::Context) {
+        use rayoflight::problem::{MAX_SITES, Order, Quic};
+        let Some(p) = self.paths.clone() else { return };
+        let sent = if self.home.running() {
+            let sites = self.ray.no_quic.iter().take(MAX_SITES).cloned().collect();
+            crate::core::problem::send(&p, &Order::Quic { token: crate::core::problem::new_token(), what: Quic::Back, sites })
+        } else {
+            ray::clear_no_quic(&p)
+        };
+        match sent {
+            Ok(()) => {
+                self.ray.no_quic.clear();
+                self.ray.checked_at = Some(Instant::now());
+                self.toast(ctx, Lvl::Ok, "Возвращаю QUIC для этих сайтов");
+            }
+            Err(e) => self.toast(ctx, Lvl::Err, format!("Не удалось вернуть QUIC: {e}")),
         }
     }
 
@@ -473,6 +531,9 @@ impl App {
         settings::set_ray_apps(&self.ray.lists[0].join(","), &self.ray.lists[1].join(","));
         settings::set_ray_experiment(&self.ray.experiment);
         settings::set_ray_quic(&self.ray.quic);
+        if crate::core::TEST_BUILD {
+            settings::set_ray_video(&self.ray.video);
+        }
         settings::set_ray_autolist(self.ray.auto);
         settings::set_ray_dns(self.ray.dns);
         self.ray.dirty = false;

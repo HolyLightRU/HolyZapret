@@ -381,7 +381,7 @@ mod tests {
             let tg = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let tg_addr = tg.local_addr().unwrap();
             let server = tokio::spawn(fake_telegram(tg));
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let port = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap().local_addr().unwrap().port();
             let secret = new_secret();
             let mut routes = Routes::new(None, false).unwrap();
             routes.plain_ws = Some(tg_addr);
@@ -414,7 +414,7 @@ mod tests {
     fn live_proxy_end_to_end() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let port = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap().local_addr().unwrap().port();
             let secret = new_secret();
             let handle = start(Config { port, secret, cloudflare: true, cf_domain: String::new(), lan: false }).unwrap();
             for (dc, proto) in [(2i16, Proto::Secure), (-4, Proto::Intermediate), (1, Proto::Abridged), (5, Proto::Secure)] {
@@ -459,7 +459,7 @@ mod tests {
     fn wrong_secret_is_counted_and_dropped() {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
-            let port = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+            let port = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap().local_addr().unwrap().port();
             let cfg = Config { port, secret: new_secret(), cloudflare: false, cf_domain: String::new(), lan: false };
             let handle = start(cfg).unwrap();
             let (init, _) = peers::client(&new_secret(), Proto::Secure, 2);

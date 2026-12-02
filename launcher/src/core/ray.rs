@@ -22,6 +22,22 @@ pub fn auto_sites(paths: &Paths) -> Vec<String> {
     std::fs::read_to_string(autolist_path(paths)).unwrap_or_default().lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect()
 }
 
+pub fn no_quic_in(memory: &str) -> Vec<String> {
+    memory.lines().filter_map(|l| l.split('\t').next()?.strip_prefix(rayoflight::flows::NO_QUIC)).filter(|s| !s.is_empty()).map(String::from).collect()
+}
+
+pub fn no_quic_sites(paths: &Paths) -> Vec<String> {
+    no_quic_in(&std::fs::read_to_string(memory_path(paths)).unwrap_or_default())
+}
+
+pub fn clear_no_quic(paths: &Paths) -> std::io::Result<()> {
+    let path = memory_path(paths);
+    let text: String = std::fs::read_to_string(&path)?.lines().filter(|l| !l.starts_with(rayoflight::flows::NO_QUIC)).map(|l| format!("{l}\n")).collect();
+    let tmp = path.with_extension("new");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, &path)
+}
+
 pub fn clear_autolist(paths: &Paths) {
     let _ = std::fs::remove_file(autolist_path(paths));
 }
@@ -52,6 +68,16 @@ pub const EXPERIMENTS: [(&str, &str, &str); 23] = [
 ];
 
 pub const EXTRA: [&str; 13] = ["pause", "sni-max", "fake-copy", "wssize", "sni-vk", "sni-fonts", "overlap", "fake-only", "fakedsplit", "fakedsplit-ttl", "overlap-2", "overlap-sld", "fake-ts"];
+
+pub const VIDEO: [(&str, &str, &str); 3] = [
+    ("", "Само", "Видео загружается как обычно: через QUIC или приёмом самоподстройки. Если по TCP видео не идёт с нескольких серверов, на сутки включается маленькое окно"),
+    ("ws", "Маленькое окно", "Для проверки, если страницы YouTube открываются, а видео нет. Видео может загружаться медленнее. QUIC для видеосерверов отключается. Работает только по IPv4"),
+    ("ws2", "Окно без фейков", "Второй вариант маленького окна, без фейков. Попробуйте его, если первый не помог"),
+];
+
+pub fn video_label(name: &str) -> &'static str {
+    VIDEO.iter().find(|v| v.0 == name).unwrap_or(&VIDEO[0]).1
+}
 
 pub const QUIC_EXPERIMENTS: [(&str, &str, &str); 6] = [
     (
@@ -185,6 +211,10 @@ pub fn cli_args(paths: &Paths, experiment: &str, live: &std::path::Path, gf: &su
     format!("{} --priority -100 --live \"{}\" --live-ms {}{dns}", engine_args(paths, tcp, quic, gf), live.display(), PICK_LIVE_MS)
 }
 
+pub fn idle_args(paths: &Paths) -> String {
+    format!("--bin \"{}\" --lists \"{}\" --experiment none --priority -100", paths.bin().display(), paths.exp_lists().display())
+}
+
 pub const PICK_LIVE_MS: u64 = 300;
 
 pub const QUIC_BLOCK: &str = "quic-block";
@@ -236,6 +266,8 @@ pub fn experiment_label(name: &str) -> &'static str {
         "badsum" => return "Фейк с неверной суммой",
         "split" => return "Разрез без фейков",
         "fake-rst" => return "Ложный сброс",
+        "yt-ws" => return video_label("ws"),
+        "yt-ws2" => return video_label("ws2"),
         _ => {}
     }
     EXPERIMENTS.iter().find(|e| e.0 == name).map(|e| e.1).unwrap_or("Как general")
@@ -334,6 +366,26 @@ pub struct Live {
     pub techniques: Vec<TechLive>,
     pub recent: Vec<LiveItem>,
     pub warp: Option<WarpLive>,
+    pub hotspot: Option<HotspotLive>,
+    pub qwatch: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HotspotLive {
+    pub found: bool,
+    pub open: bool,
+    pub looped: bool,
+    pub address: String,
+    pub error: Option<String>,
+    pub failed: u64,
+    pub guests: Vec<(String, u64)>,
+}
+
+impl HotspotLive {
+    pub fn owns(&self, device: &str) -> bool {
+        let net = |ip: &str| ip.parse::<std::net::Ipv4Addr>().ok().map(|v| { let o = v.octets(); [o[0], o[1], o[2]] });
+        device == rayoflight::flows::UNKNOWN_GUEST || self.guests.iter().any(|(ip, _)| ip == device) || net(device).is_some_and(|d| net(&self.address) == Some(d))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -409,6 +461,20 @@ pub fn parse_live(text: &str) -> Option<Live> {
             done: n(&v["warp"]["done"]),
             answered: n(&v["warp"]["answered"]),
         }),
+        qwatch: v["qwatch"].as_array().map(|a| a.iter().filter_map(s).collect()).unwrap_or_default(),
+        hotspot: v["hotspot"].is_object().then(|| {
+            let h = &v["hotspot"];
+            let b = |x: &serde_json::Value| x.as_bool().unwrap_or(false);
+            HotspotLive {
+                found: b(&h["found"]),
+                open: b(&h["open"]),
+                looped: b(&h["looped"]),
+                address: s(&h["address"]).unwrap_or_default(),
+                error: s(&h["error"]),
+                failed: n(&h["failed"]),
+                guests: h["guests"].as_array().map(|a| a.iter().filter_map(|g| Some((s(&g["ip"])?, n(&g["ago"])))).collect()).unwrap_or_default(),
+            }
+        }),
         time: s(&v["time"]).unwrap_or_default(),
         mode: s(&v["mode"]).unwrap_or_else(|| "general".into()),
         handled: n(&v["handled"]),
@@ -445,6 +511,17 @@ pub fn read_live(paths: &Paths) -> Option<(Live, std::time::Duration)> {
     let p = live_path(paths);
     let age = std::fs::metadata(&p).ok()?.modified().ok()?.elapsed().unwrap_or_default();
     Some((parse_live(&std::fs::read_to_string(&p).ok()?)?, age))
+}
+
+pub fn devices(live: &Live) -> (Vec<AppActivity>, Vec<AppActivity>) {
+    let spot = live.hotspot.clone().unwrap_or_default();
+    by_app(live)
+        .into_iter()
+        .filter_map(|mut a| {
+            a.app = a.app.strip_prefix(DEVICE)?.to_string();
+            Some(a)
+        })
+        .partition(|a| !spot.owns(&a.app))
 }
 
 pub fn by_app(live: &Live) -> Vec<AppActivity> {
@@ -543,6 +620,71 @@ pub fn config_current(paths: &Paths) -> bool {
 
 pub fn write_config(paths: &Paths, stamp: &str) -> anyhow::Result<()> {
     let body = config_body(paths).ok_or_else(|| anyhow::anyhow!("нет {}", paths.bin().join(EXE).display()))?;
+    write_body(paths, &body, stamp)
+}
+
+const NEWER_FLAGS: [(&str, bool); 2] = [("--hotspot", false), ("--video", true)];
+const BASIC_FLAGS: [&str; 7] = ["--log", "--bin", "--lists", "--live", "--memory", "--app-all", "--app-skip"];
+const BASIC: [&str; 7] = ["--experiment", "adaptive", "--quic", "adaptive", "--own", "http,google,cf,voice,myip-tcp,myip-quic", "--dns"];
+
+fn without_flag(args: &[String], flag: &str, value: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        if a == flag {
+            if value {
+                it.next();
+            }
+        } else {
+            out.push(a.clone());
+        }
+    }
+    out
+}
+
+fn simpler(full: &[String]) -> Vec<Vec<String>> {
+    let known = NEWER_FLAGS.iter().fold(full.to_vec(), |a, (flag, value)| without_flag(&a, flag, *value));
+    let mut basic: Vec<String> = full.windows(2).filter(|w| BASIC_FLAGS.contains(&w[0].as_str())).flatten().cloned().collect();
+    basic.extend(BASIC.iter().map(|s| s.to_string()));
+    let mut all = vec![full.to_vec(), known, basic];
+    all.dedup();
+    all
+}
+
+fn accepts(engine: &std::path::Path, args: &[String]) -> bool {
+    use std::os::windows::process::CommandExt;
+    use std::process::{Command, Stdio};
+    let mut cmd = Command::new(engine);
+    cmd.args(without_flag(args, "--log", true)).args(["--stamp", "1", "--dry-run"]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).creation_flags(0x0800_0000);
+    let Ok(mut child) = cmd.spawn() else { return false };
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        match child.try_wait() {
+            Ok(Some(code)) => return code.success(),
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(std::time::Duration::from_millis(100)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
+    }
+}
+
+pub fn fitting_args(paths: &Paths, engine: &std::path::Path) -> anyhow::Result<Vec<String>> {
+    let full = split_args(&service_args(paths).ok_or_else(|| anyhow::anyhow!("нет {}", paths.bin().join(EXE).display()))?);
+    simpler(&full)
+        .into_iter()
+        .find(|a| accepts(engine, a))
+        .ok_or_else(|| anyhow::anyhow!("движок этой версии не принимает ваши настройки"))
+}
+
+pub fn write_args(paths: &Paths, args: &[String], stamp: &str) -> anyhow::Result<()> {
+    write_body(paths, &args.join("\n"), stamp)
+}
+
+fn write_body(paths: &Paths, body: &str, stamp: &str) -> anyhow::Result<()> {
     let path = config_path(paths);
     let tmp = path.with_extension("tmp");
     std::fs::write(&tmp, format!("{body}\n--stamp\n{stamp}\n"))?;
@@ -580,11 +722,16 @@ fn service_args(paths: &Paths) -> Option<String> {
     if super::settings::ray_dns() {
         cmd.push_str(" --dns");
     }
+    let video = super::settings::ray_video();
+    cmd.push_str(&format!(" --video {}", if video.is_empty() { rayoflight::ws::AUTO } else { &video }));
     if super::settings::ray_autolist() {
         cmd.push_str(&format!(" --autolist \"{}\"", autolist_path(paths).display()));
     }
     if super::settings::ray_gateway() {
         cmd.push_str(" --forward");
+    }
+    if super::settings::ray_hotspot() {
+        cmd.push_str(" --hotspot");
     }
     if super::settings::ray_warp() && experiment == "adaptive" {
         cmd.push_str(&format!(" --warp {}", super::warp::PROXY_PORT));
@@ -618,6 +765,9 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
         super::settings::ray_experiment(),
         quic_label(&super::settings::ray_quic())
     )];
+    if super::TEST_BUILD {
+        out.push(format!("Видео YouTube: {}", video_label(&super::settings::ray_video())));
+    }
     let (all, skip) = super::settings::ray_apps();
     if !all.is_empty() || !skip.is_empty() {
         out.push(format!("Обходить целиком: {}; не трогать: {}", if all.is_empty() { "—" } else { &all }, if skip.is_empty() { "—" } else { &skip }));
@@ -644,6 +794,7 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
                     l.rst[0], l.rst[1], l.rst[2], l.rst[3]
                 ));
             }
+            out.extend(qwatch_lines(&l.qwatch));
             out.push(format!("Голос Discord: фейки перед {} пакетами; игры UDP: фейки перед {} потоками", l.voice, l.game_udp));
             match &l.warp {
                 Some(w) => out.push(format!(
@@ -677,8 +828,9 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
                 out.extend(games.into_iter().map(|s| format!("  {s}")));
             }
             let gw: Vec<String> = l.recent.iter().rev().filter(device).take(60).map(line).collect();
-            if !gw.is_empty() || l.gateway {
-                out.push(format!("Шлюз: {}, решения по устройствам (последние {}):", if l.gateway { "включён в движке" } else { "в движке выключен" }, gw.len()));
+            if !gw.is_empty() || l.gateway || l.hotspot.is_some() {
+                let state = |on: bool| if on { "включён в движке" } else { "в движке выключен" };
+                out.push(format!("Шлюз: {}, хот-спот: {}, решения по устройствам (последние {}):", state(l.gateway), state(l.hotspot.is_some()), gw.len()));
                 out.extend(gw.into_iter().map(|s| format!("  {s}")));
             }
         }
@@ -693,11 +845,42 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
         if auto.is_empty() { String::new() } else { format!(": {}", auto.iter().take(30).cloned().collect::<Vec<_>>().join(", ")) }
     ));
     if let Ok(m) = std::fs::read_to_string(memory_path(paths)) {
-        let (games, mut sites): (Vec<&str>, Vec<&str>) = m.lines().filter(|l| !l.trim().is_empty()).partition(|l| l.starts_with(rayoflight::flows::UDP_KEY));
-        sites.sort_by_key(|r| memory_is_plain(r));
+        use rayoflight::flows::{NAME, NO_QUIC, NODE, QUIC_GROUP, SITE_NAME, STAT, UDP_KEY};
+        let start = start_technique();
+        let rows: Vec<&str> = m.lines().filter(|l| !l.trim().is_empty()).collect();
+        let with = |p: &str| rows.iter().filter(|l| l.starts_with(p)).copied().collect::<Vec<&str>>();
+        let games = with(UDP_KEY);
+        let is_quic = |l: &str| l.split('\t').nth(1).is_some_and(|t| t.starts_with("quic-"));
+        let mut sites: Vec<&str> = rows.iter().filter(|l| !is_quic(l)).filter(|l| ![UDP_KEY, NAME, SITE_NAME, STAT, NODE].iter().any(|p| l.starts_with(p))).copied().collect();
+        sites.sort_by_key(|r| memory_is_plain(r, start.as_deref()));
         if !sites.is_empty() {
-            out.push(format!("Самоподстройка запомнила сайтов: {} (сначала со сбоями и особым приёмом)", sites.len()));
+            out.push(format!("Самоподстройка запомнила сайтов: {} (сначала со сбоями и не на первом шаге)", sites.len()));
             out.extend(sites.iter().take(60).map(|r| format!("  {}", r.replace('\t', " · "))));
+        }
+        let mut quic: Vec<&str> = rows.iter().copied().filter(|l| is_quic(l) && ![NO_QUIC, QUIC_GROUP].iter().any(|p| l.starts_with(p))).collect();
+        quic.sort_by_key(|r| memory_is_plain(r, None));
+        if !quic.is_empty() {
+            out.push(format!("QUIC, самоподстройка запомнила сайтов: {} (сначала со сбоями и не на первом шаге)", quic.len()));
+            out.extend(quic.iter().take(40).map(|r| format!("  {}", r.replace('\t', " · "))));
+        }
+        for r in with(QUIC_GROUP) {
+            let tech = r.split('\t').nth(1).unwrap_or_default();
+            out.push(format!("QUIC, общий шаг для новых серверов видео YouTube: {tech}"));
+        }
+        let off = no_quic_in(&m);
+        if !off.is_empty() {
+            out.push(format!("QUIC отключён для сайтов: {}", off.join(", ")));
+        }
+        for (prefix, title) in [
+            (STAT, "Какие приёмы выручали сайты (выручил/нет)"),
+            (NAME, "Какие имена фейка выручали сайты (выручило/нет)"),
+            (SITE_NAME, "Имя фейка, запомненное для сайта"),
+            (NODE, "Приём по узлам (сеть)"),
+        ] {
+            let part = with(prefix);
+            if !part.is_empty() {
+                out.push(format!("{title}: {}", memory_brief(&part, prefix, 30)));
+            }
         }
         if !games.is_empty() {
             out.push(format!("Игры (UDP), самоподстройка запомнила программ: {}", games.len()));
@@ -710,6 +893,14 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
         out.extend(tail.into_iter().map(|l| format!("  {l}")));
     }
     out
+}
+
+fn qwatch_lines(rows: &[String]) -> Vec<String> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let title = "Видео YouTube, наблюдение с запуска движка (только запись; пауза, буфер и простой остановкой не считаются):";
+    std::iter::once(title.to_string()).chain(rows.iter().map(|r| format!("  {r}"))).collect()
 }
 
 fn squash(lines: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
@@ -728,9 +919,31 @@ fn squash(lines: impl Iterator<Item = String>, limit: usize) -> Vec<String> {
     out.into_iter().map(|(l, _, n)| if n > 1 { format!("{l} (ещё {} таких же)", n - 1) } else { l }).collect()
 }
 
-fn memory_is_plain(row: &str) -> bool {
+fn memory_brief(rows: &[&str], prefix: &str, limit: usize) -> String {
+    let mut shown: Vec<String> = rows
+        .iter()
+        .take(limit)
+        .map(|r| {
+            let f: Vec<&str> = r.split('\t').collect();
+            let name = f[0].strip_prefix(prefix).unwrap_or(f[0]);
+            let tech = f.get(1).copied().unwrap_or("");
+            match (prefix, f.get(2), f.get(3)) {
+                (p, Some(ok), Some(bad)) if p == rayoflight::flows::STAT || p == rayoflight::flows::NAME => format!("{name} {ok}/{bad}"),
+                (p, Some(ok), _) if p == rayoflight::flows::NODE => format!("{name} {tech} ({ok})"),
+                (p, Some(&"1"), _) if p == rayoflight::flows::SITE_NAME => format!("{name} {tech} (загрузка прошла)"),
+                _ => format!("{name} {tech}"),
+            }
+        })
+        .collect();
+    if rows.len() > limit {
+        shown.push(format!("и ещё {}", rows.len() - limit));
+    }
+    shown.join(", ")
+}
+
+fn memory_is_plain(row: &str, start: Option<&str>) -> bool {
     let f: Vec<&str> = row.split('\t').collect();
-    let plain_tech = f.get(1).is_some_and(|t| matches!(*t, "general" | "quic-general"));
+    let plain_tech = f.get(1).is_some_and(|t| matches!(*t, "general" | "quic-general") || Some(*t) == start);
     let no_fails = f.get(3).is_none_or(|n| n.trim() == "0");
     plain_tech && no_fails
 }
@@ -750,6 +963,73 @@ pub fn last_line(paths: &Paths) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn words(s: &str) -> Vec<String> {
+        s.split(' ').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn older_engine_gets_only_what_it_knows() {
+        let full = words("--log l --bin b --lists s --experiment adaptive:sni-max --quic general --own http --video ws --forward --hotspot --app-skip a.exe");
+        let all = simpler(&full);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], full);
+        assert_eq!(all[1], words("--log l --bin b --lists s --experiment adaptive:sni-max --quic general --own http --forward --app-skip a.exe"));
+        assert!(all[2].starts_with(&words("--log l --bin b --lists s --app-skip a.exe --experiment adaptive")), "{:?}", all[2]);
+        assert!(all[2].iter().all(|a| a != "--hotspot" && a != "--forward" && a != "ws"));
+        assert_eq!(simpler(&words("--bin b --lists s --dns")).len(), 2, "одинаковые настройки не проверяем дважды");
+        assert!(!accepts(std::path::Path::new("нет-такого-движка.exe"), &full));
+    }
+
+    #[test]
+    #[ignore]
+    fn real_older_engine_live() {
+        let engine = PathBuf::from(std::env::var("HZ_OLD_ENGINE").unwrap());
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..");
+        let bin = root.join("bin").display().to_string();
+        let lists = root.join("exp-list").display().to_string();
+        let mut full = vec!["--log".to_string(), "нет-такой-папки/l.log".into(), "--bin".into(), bin, "--lists".into(), lists];
+        full.extend(words("--experiment adaptive:sni-pool --quic adaptive --own http,google,cf,voice,myip-tcp,myip-quic,game-tcp,game-udp --game-tcp 1024-65535 --game-udp 1024-65535 --live x.json --memory x.tsv --dns --autolist x.txt --forward --warp 40000 --app-all curl.exe"));
+        let plain = accepts(&engine, &full);
+        full.extend(words("--video ws --hotspot"));
+        let all = simpler(&full);
+        println!("без новых параметров: {plain}; по порядку: {:?}", all.iter().map(|a| accepts(&engine, a)).collect::<Vec<_>>());
+        let odd = simpler(&words(&full.join(" ").replace("adaptive:sni-pool", "adaptive:нет-такого")));
+        println!("незнакомый приём: {:?}", odd.iter().map(|a| accepts(&engine, a)).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn video_watch_reaches_the_report_and_old_engines_have_none() {
+        let w = rayoflight::qwatch::Shared::default();
+        assert!(parse_live(&rayoflight::activity::with_extra(r#"{"running":true,"recent":[]}"#, &w.json())).unwrap().qwatch.is_empty());
+        let key = ("192.168.1.10".parse().unwrap(), 50000, "173.194.0.1".parse().unwrap(), 443);
+        w.begin(key, Some("quic-general"), 1);
+        let l = parse_live(&rayoflight::activity::with_extra(r#"{"running":false,"recent":[]}"#, &w.json())).unwrap();
+        let rows = qwatch_lines(&l.qwatch);
+        assert!(!l.running && rows.len() == 2 && rows[1].starts_with("  наблюдение за видео YouTube: QUIC — соединений 1 "), "{rows:?}");
+        assert!(qwatch_lines(&parse_live(r#"{"running":true,"recent":[]}"#).unwrap().qwatch).is_empty());
+    }
+
+    #[test]
+    fn hotspot_devices_are_kept_apart_from_gateway_ones() {
+        let item = |app: &str| format!("{{\"time\":\"10:00:00\",\"host\":\"youtube.com\",\"app\":\"{app}\",\"handled\":true,\"why\":\"сайт в списке\"}}");
+        let items = ["устройство 192.168.1.23", "устройство 192.168.137.67", "устройство 192.168.137.90", "устройство хот-спота", "opera.exe"].map(item).join(",");
+        let spot = "\"hotspot\":{\"found\":true,\"open\":true,\"looped\":false,\"address\":\"192.168.137.1\",\"error\":null,\"failed\":3,\"guests\":[{\"ip\":\"192.168.137.67\",\"ago\":4}]},";
+        let live = parse_live(&format!("{{{spot}\"running\":true,\"recent\":[{items}]}}")).unwrap();
+        let h = live.hotspot.clone().unwrap();
+        assert!(h.found && h.open && !h.looped && h.error.is_none());
+        assert_eq!((h.failed, h.guests.clone()), (3, vec![("192.168.137.67".to_string(), 4)]));
+        let (gate, guests) = devices(&live);
+        let names = |v: &[AppActivity]| {
+            let mut n: Vec<String> = v.iter().map(|a| a.app.clone()).collect();
+            n.sort();
+            n
+        };
+        assert_eq!(names(&gate), ["192.168.1.23"]);
+        assert_eq!(names(&guests), ["192.168.137.67", "192.168.137.90", "хот-спота"]);
+        let without = parse_live(&format!("{{\"running\":true,\"recent\":[{}]}}", item("устройство 192.168.1.23"))).unwrap();
+        assert!(without.hotspot.is_none() && devices(&without).0.len() == 1 && devices(&without).1.is_empty());
+    }
 
     #[test]
     fn arguments_split_into_config_lines_keeping_quoted_paths() {
@@ -829,7 +1109,21 @@ mod tests {
 
 #[cfg(test)]
 mod report_tests {
-    use super::{memory_is_plain, squash};
+    use super::{memory_brief, memory_is_plain, no_quic_in, squash};
+
+    #[test]
+    fn every_video_mode_is_known_to_the_engine() {
+        for (name, label, _) in &super::VIDEO[1..] {
+            let tech = rayoflight::desync::video(name).expect("движок знает режим");
+            assert_eq!(super::experiment_label(tech.name), *label);
+        }
+        assert_eq!((super::video_label(""), super::video_label("нет такого")), (super::VIDEO[0].1, super::VIDEO[0].1));
+    }
+
+    #[test]
+    fn sites_without_quic_are_read_from_memory() {
+        assert_eq!(no_quic_in("youtube.com\tquic-general\t1\t0\nnoquic:youtube.com\tquic-block\t0\t0\nquic:googlevideo.com\tquic-random\t0\t0\n"), vec!["youtube.com".to_string()]);
+    }
 
     #[test]
     fn repeated_decisions_are_squashed() {
@@ -841,7 +1135,14 @@ mod report_tests {
     #[test]
     fn memory_rows_with_trouble_go_first() {
         let mut rows = vec!["a.com	general	5	0", "b.com	none	1	0", "c.com	general	0	3", "d.com	quic-general	2	0"];
-        rows.sort_by_key(|r| memory_is_plain(r));
+        rows.sort_by_key(|r| memory_is_plain(r, None));
         assert_eq!(rows.iter().map(|r| &r[..5]).collect::<Vec<_>>(), vec!["b.com", "c.com", "a.com", "d.com"]);
+        let mut rows = vec!["a.com\tgeneral\t5\t0", "b.com\tsni-pool\t1\t0", "c.com\tttl\t1\t0"];
+        rows.sort_by_key(|r| memory_is_plain(r, Some("sni-pool")));
+        assert_eq!(rows.iter().map(|r| &r[..5]).collect::<Vec<_>>(), vec!["c.com", "a.com", "b.com"]);
+        assert_eq!(memory_brief(&["fakename:x.com\tfonts.google.com\t0\t0"], "fakename:", 30), "x.com fonts.google.com");
+        assert_eq!(memory_brief(&["fakename:x.com@1.2.3\tvk.com\t1\t0"], "fakename:", 30), "x.com@1.2.3 vk.com (загрузка прошла)");
+        assert_eq!(memory_brief(&["stat:ttl\tttl\t4\t1", "stat:md5sig\tmd5sig\t1\t2"], "stat:", 1), "ttl 4/1, и ещё 1");
+        assert_eq!(memory_brief(&["node:87.253.59\tnone\t5\t0"], "node:", 30), "87.253.59 none (5)");
     }
 }

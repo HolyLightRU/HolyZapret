@@ -5,7 +5,7 @@ use crate::windivert::{self, Address, Handle, Lib};
 use crate::tls;
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -381,7 +381,7 @@ fn firewall(on: bool) {
 }
 
 pub fn start<A: Clone + Send + 'static>(lib: Lib, priority: i16, shared: Arc<Shared>, engine: Arc<Mutex<Engine<A>>>, ended: Arc<AtomicBool>, log: Arc<Log>) -> Result<(), String> {
-    let listener = TcpListener::bind(("0.0.0.0", 0)).map_err(|e| format!("WARP: не открылся порт для перенаправления: {e}"))?;
+    let listener = crate::ports::tcp(Ipv4Addr::UNSPECIFIED).map_err(|e| format!("WARP: не открылся порт для перенаправления: {e}"))?;
     let listen = listener.local_addr().map_err(|e| e.to_string())?.port();
     shared.listen.store(listen, Ordering::Relaxed);
     firewall(true);

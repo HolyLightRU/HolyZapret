@@ -322,6 +322,10 @@ impl App {
             });
         });
         let Some(act) = act else { return };
+        if self.removal.active() && !matches!(act, Act::Quit) {
+            tray::show_window();
+            return;
+        }
         match act {
             Act::PowerOff => self.fly.confirm_off = true,
             Act::Power => {
@@ -361,18 +365,7 @@ impl App {
                 self.tab = super::Tab::Phone;
                 tray::show_window();
             }
-            Act::Quit => {
-                if crate::core::lanproxy::control::running() || self.working() {
-                    tray::show_window();
-                    if crate::core::lanproxy::control::running() {
-                        self.confirm = Some(super::confirm::Confirm::QuitSharing);
-                    } else {
-                        self.request_quit(ctx);
-                    }
-                } else {
-                    tray::exit();
-                }
-            }
+            Act::Quit => self.quit(ctx),
         }
     }
 
@@ -474,6 +467,10 @@ impl App {
     }
 
     fn menu_act(&mut self, ctx: &egui::Context, act: Act) {
+        if self.removal.active() && !matches!(act, Act::Quit) {
+            tray::show_window();
+            return;
+        }
         let status = self.status.clone();
         let foreign = status.as_ref().is_some_and(|s| s.foreign_dir().is_some());
         let state = status.as_ref().map(|s| s.service.clone());
@@ -501,18 +498,7 @@ impl App {
                 tray::show_window();
             }
             Act::Open => tray::show_window(),
-            Act::Quit => {
-                if crate::core::lanproxy::control::running() || self.working() {
-                    tray::show_window();
-                    if crate::core::lanproxy::control::running() {
-                        self.confirm = Some(super::confirm::Confirm::QuitSharing);
-                    } else {
-                        self.request_quit(ctx);
-                    }
-                } else {
-                    tray::exit();
-                }
-            }
+            Act::Quit => self.quit(ctx),
             _ => {}
         }
     }

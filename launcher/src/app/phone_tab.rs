@@ -59,21 +59,24 @@ fn finding_row(ui: &mut egui::Ui, f: &Finding, enabled: bool) -> bool {
     clicked
 }
 
-fn muted(text: impl Into<String>) -> RichText {
+pub(super) fn muted(text: impl Into<String>) -> RichText {
     RichText::new(text.into()).color(Color32::from_gray(175)).size(13.0)
 }
 
 pub(super) fn qr(ui: &mut egui::Ui, text: &str, side: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), Color32::WHITE);
+    ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::WHITE);
+    paint_qr(ui.painter(), rect, text, 1.0);
+}
+
+pub(super) fn paint_qr(p: &egui::Painter, rect: egui::Rect, text: &str, alpha: f32) {
     let Ok(code) = qrcodegen::QrCode::encode_text(text, qrcodegen::QrCodeEcc::Medium) else { return };
     let n = code.size();
     let quiet = 3;
-    let cell = ((side / (n + quiet * 2) as f32).floor()).max(1.0);
+    let cell = ((rect.width() / (n + quiet * 2) as f32).floor()).max(1.0);
     let used = cell * n as f32;
     let origin = rect.center() - Vec2::splat(used / 2.0);
-    let ink = Color32::from_rgb(24, 16, 30);
+    let ink = Color32::from_rgb(24, 16, 30).gamma_multiply(alpha);
     for y in 0..n {
         for x in 0..n {
             if code.get_module(x, y) {
@@ -115,26 +118,29 @@ fn stat(ui: &mut egui::Ui, value: &str, caption: &str, divider: bool) {
     }
 }
 
-fn mode_tile(ui: &mut egui::Ui, glyph: &str, on: bool, title: &str, sub: &str, state: (&str, Color32), tip: &str, enabled: bool) -> Option<bool> {
+#[allow(clippy::too_many_arguments)]
+pub(super) fn mode_tile(ui: &mut egui::Ui, glyph: &str, on: bool, title: &str, sub: &str, state: (&str, Color32), tip: &str, switch: Option<bool>) -> Option<bool> {
     let mut out = None;
     theme::card(ui, |ui| {
         let r = ui
-            .horizontal(|ui| {
-                theme::emblem(ui, on, glyph, 58.0);
-                ui.add_space(8.0);
-                ui.vertical(|ui| {
-                    ui.set_max_width((ui.available_width() - 56.0).max(80.0));
-                    ui.spacing_mut().item_spacing.y = 3.0;
-                    ui.label(RichText::new(title).font(theme::semibold(15.0)).strong().color(Color32::WHITE));
-                    ui.add(egui::Label::new(muted(sub)).truncate());
-                    theme::chip(ui, state.0, state.1);
-                });
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let mut v = on;
-                    if ui.add_enabled_ui(enabled, |ui| theme::toggle(ui, &mut v)).inner.changed() {
-                        out = Some(v);
+            .vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 3.0;
+                ui.allocate_ui_with_layout(Vec2::new(ui.available_width(), 46.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    theme::emblem(ui, on, glyph, 46.0);
+                    if let Some(enabled) = switch {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let mut v = on;
+                            if ui.add_enabled_ui(enabled, |ui| theme::toggle(ui, &mut v)).inner.changed() {
+                                out = Some(v);
+                            }
+                        });
                     }
                 });
+                ui.add_space(3.0);
+                ui.label(RichText::new(title).font(theme::semibold(15.0)).strong().color(Color32::WHITE));
+                ui.add(egui::Label::new(muted(sub)).truncate().show_tooltip_when_elided(false));
+                ui.add_space(1.0);
+                theme::chip(ui, state.0, state.1);
             })
             .response;
         r.on_hover_text(tip);
@@ -205,7 +211,7 @@ impl App {
         if on && self.phone.gw_live_at.is_none_or(|t| t.elapsed() > std::time::Duration::from_secs(2)) {
             self.phone.gw_live_at = Some(std::time::Instant::now());
             self.phone.gw_live = self.paths.as_ref().and_then(ray::read_live).map(|(l, age)| {
-                let devices = ray::by_app(&l).into_iter().filter(|a| a.app.starts_with(ray::DEVICE)).collect();
+                let devices = ray::devices(&l).0;
                 (l.running && age.as_secs() < 10, l.gateway, devices)
             });
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
@@ -247,18 +253,24 @@ impl App {
         let installed = self.status.as_ref().is_some_and(|s| s.service != crate::core::service::ServiceState::NotInstalled);
         let strategy = self.status.as_ref().and_then(|s| s.active_strategy().map(String::from)).and_then(|id| self.strategies.iter().find(|s| s.matches(&id)).cloned());
         self.spawn(ctx, move |p, tx| {
-            match gateway::apply(v) {
+            let forwarding = || match gateway::apply(v) {
                 Ok(m) => super::notify(tx, Lvl::Ok, m),
                 Err(e) => super::notify(tx, Lvl::Err, format!("Пересылка на сетевой карте не изменилась: {e}")),
+            };
+            if v {
+                forwarding();
             }
             if let (true, Some(s)) = (installed, strategy) {
                 super::result_msg(tx, crate::core::service::refresh(p, &s), "Не удалось переустановить службу");
+            }
+            if !v {
+                forwarding();
             }
         });
     }
 
     fn gateway_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, view: &GwView) {
-        use crate::core::{gateway, ray};
+        use crate::core::gateway;
         let mut fix = false;
         let mut copy = None;
         theme::card(ui, |ui| {
@@ -311,7 +323,7 @@ impl App {
             } else {
                 ui.label(muted(format!("Через шлюз · {}", view.devices.len())));
                 for d in &view.devices {
-                    let name = d.app.trim_start_matches(ray::DEVICE).to_string();
+                    let name = d.app.clone();
                     let hosts = d.hosts.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
                     let rect = egui::Rect::from_min_size(ui.cursor().min, Vec2::new(ui.available_width(), 32.0));
                     ui.painter().rect_filled(rect, CornerRadius::same(10), Color32::from_white_alpha(6));
@@ -378,11 +390,13 @@ impl App {
         let fw_error = control::firewall_error().filter(|_| snap.is_some());
         let protected = self.status.as_ref().is_some_and(|s| s.engine_running);
         let gw = self.gateway_view(ctx);
+        let spot = self.spot_view(ctx);
         let mut act = None;
         let mut gw_toggle = None;
+        let mut spot_toggle = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.columns(2, |c| {
+            ui.columns(3, |c| {
                 for col in c.iter_mut() {
                     col.spacing_mut().item_spacing.x = 10.0;
                 }
@@ -395,11 +409,11 @@ impl App {
                     &mut c[0],
                     theme::icon::PHONE,
                     snap.is_some(),
-                    "Раздача на телефон",
+                    "Раздача",
                     "Телефоны и планшеты",
                     (&share_state.0, share_state.1),
                     "Телефоны и другие устройства в вашей домашней сети получают обход HolyZapret через этот компьютер: без root, VPN-серверов и приложений на компьютере. Доступ только из локальной сети.",
-                    true,
+                    Some(true),
                 ) {
                     act = Some(Act::Toggle(v));
                 }
@@ -413,13 +427,16 @@ impl App {
                     &mut c[1],
                     theme::icon::TV,
                     gw.on,
-                    "Компьютер как шлюз",
+                    "Шлюз",
                     "Приставки и телевизоры",
                     (&gw_state.0, gw_state.1),
                     "Для приставок и телевизоров, где прокси не помогает: PlayStation, Xbox, Switch, телевизоры. В настройках сети устройства этот компьютер указывается как шлюз, и всё, что открывает устройство, идёт через обход.",
-                    !self.busy,
+                    Some(!self.busy),
                 ) {
                     gw_toggle = Some(v);
+                }
+                if let Some(v) = self.spot_tile(&mut c[2], &spot) {
+                    spot_toggle = Some(v);
                 }
             });
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -554,6 +571,10 @@ impl App {
                     }
                 });
             }
+            if self.spot_shown(&spot) {
+                ui.add_space(2.0);
+                self.spot_card(ui, ctx, &spot);
+            }
             if gw.on {
                 ui.add_space(2.0);
                 self.gateway_card(ui, ctx, &gw);
@@ -562,7 +583,7 @@ impl App {
             let a = addr.clone().unwrap_or_else(|| "адрес_компьютера:порт".into());
             theme::card(ui, |ui| {
                 ui.label(RichText::new("Как подключить").font(theme::semibold(15.0)).strong());
-                ui.add(egui::Label::new(muted("Устройство должно быть в той же сети, что и компьютер")).wrap());
+                ui.add(egui::Label::new(muted("Проще всего включить хот-спот и подключить устройство к нему. Для остальных способов устройство должно быть в той же сети, что и компьютер")).wrap());
                 ui.add_space(2.0);
                 theme::fold_row(ui, true, "Телефон через приложение v2rayNG — рекомендуем", &mut self.phone.help[0]);
                 if self.phone.help[0] {
@@ -582,7 +603,7 @@ impl App {
                 }
                 theme::fold_row(ui, false, "PlayStation, Xbox, Switch, телевизор, iPhone", &mut self.phone.help[2]);
                 if self.phone.help[2] {
-                    step(ui, 1, "Приставки и телевизоры: включите «Компьютер как шлюз» и впишите значения из его карточки в настройки сети устройства. Пошаговая инструкция — по QR-коду в той же карточке");
+                    step(ui, 1, "Приставки и телевизоры: включите «Шлюз» и впишите значения из его карточки в настройки сети устройства. Пошаговая инструкция — по QR-коду в той же карточке");
                     step(ui, 2, "iPhone и Android TV: включите раздачу и откройте страницу из QR-кода, там пошагово для каждого устройства");
                     ui.add_space(6.0);
                 }
@@ -590,6 +611,9 @@ impl App {
         });
         if let Some(v) = gw_toggle {
             self.gateway_toggle(ctx, v);
+        }
+        if let Some(v) = spot_toggle {
+            self.spot_toggle(ctx, v);
         }
         match act {
             Some(Act::Toggle(false)) => self.confirm = Some(super::confirm::Confirm::StopSharing),

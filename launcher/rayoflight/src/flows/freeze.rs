@@ -1,3 +1,4 @@
+use super::names::NAME_PROVEN;
 use super::{Engine, Key, Memory, Mode, Outcome};
 use crate::desync;
 use std::collections::HashMap;
@@ -10,6 +11,8 @@ pub const FREEZE_STALL: Duration = Duration::from_secs(3);
 pub const FREEZE_RESEND: Duration = Duration::from_secs(2);
 pub const FREEZE_KEEP: Duration = Duration::from_secs(30 * 60);
 pub const FREEZE_TO_WARP: u32 = 2;
+pub const LATE_HI: u32 = 256 * 1024;
+const LATE_NOTES: u32 = 64;
 const MAX_FROZEN: usize = 512;
 const MAX_IPS: usize = 16;
 
@@ -23,6 +26,15 @@ pub struct Watch {
     since: Instant,
     next_seq: u32,
     resend_from: Option<Instant>,
+    name: Option<&'static str>,
+    opened: Instant,
+    proven: bool,
+}
+
+impl Watch {
+    pub(super) fn late(&self) -> bool {
+        self.rcv.is_some_and(|r| r > FREEZE_HI)
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -59,21 +71,30 @@ pub type FrozenMap = HashMap<String, Frozen>;
 
 impl<A: Clone> Engine<A> {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn start_watch(&mut self, key: &Key, host: &Option<String>, tech: &'static str, id: u64, dst: IpAddr, next_seq: u32, now: Instant) {
-        if self.forward {
+    pub(super) fn start_watch(&mut self, key: &Key, host: &Option<String>, tech: &'static str, name: Option<&'static str>, id: u64, dst: IpAddr, next_seq: u32, now: Instant) {
+        if self.forward || !self.usual_network(Some(key.0), now) {
             return;
         }
         let Some(h) = host else { return };
         if let Some(f) = self.flows.get_mut(key) {
-            f.watch = Some(Watch { host: h.clone(), tech, id, dst, rcv: None, since: now, next_seq, resend_from: None });
+            f.watch = Some(Watch { host: h.clone(), tech, id, dst, rcv: None, since: now, next_seq, resend_from: None, name, opened: now, proven: false });
         }
     }
 
     pub(super) fn watch_out(&mut self, key: &Key, seq: u32, ack: u32, len: u32, now: Instant) {
         let Some(f) = self.flows.get_mut(key) else { return };
         let (Some(isn), Some(w)) = (f.srv_isn, f.watch.as_mut()) else { return };
-        let rcv = ack.wrapping_sub(isn.wrapping_add(1));
-        if rcv > FREEZE_HI {
+        let rcv = ack.wrapping_sub(isn.wrapping_add(1)).max(w.rcv.unwrap_or(0));
+        if !w.proven && (NAME_PROVEN..i32::MAX as u32).contains(&rcv) {
+            w.proven = true;
+            if let Some(name) = w.name {
+                let (host, dst) = (w.host.clone(), w.dst);
+                self.name_proven(&host, &dst, name);
+            }
+        }
+        let Some(f) = self.flows.get_mut(key) else { return };
+        let Some(w) = f.watch.as_mut() else { return };
+        if rcv > LATE_HI {
             f.watch = None;
             return;
         }
@@ -96,9 +117,20 @@ impl<A: Clone> Engine<A> {
         if rcv < FREEZE_LO || now.saturating_duration_since(w.since) < FREEZE_STALL || now.saturating_duration_since(first) < FREEZE_RESEND {
             return;
         }
-        if let Some(w) = f.watch.take() {
-            self.froze(key, w, rcv, now);
+        match f.watch.take() {
+            Some(w) if w.late() => self.stopped_late(w, rcv),
+            Some(w) => self.froze(key, w, rcv, now),
+            None => {}
         }
+    }
+
+    fn stopped_late(&mut self, w: Watch, rcv: u32) {
+        if self.late_notes >= LATE_NOTES || self.notes.len() >= 1000 {
+            return;
+        }
+        self.late_notes += 1;
+        let name = w.name.map(|n| format!(", имя в фейке {n}")).unwrap_or_default();
+        self.notes.push(format!("поздняя остановка (только запись): {} ({}) — сервер замолчал после {} КБ, приём {}{name}", w.host, w.dst, rcv / 1024, w.tech));
     }
 
     fn froze(&mut self, key: &Key, w: Watch, rcv: u32, now: Instant) {
@@ -112,9 +144,7 @@ impl<A: Clone> Engine<A> {
         if answered {
             t.answered = t.answered.saturating_sub(1);
         }
-        if let Some(d) = self.recent.iter_mut().rev().find(|d| d.id == w.id) {
-            d.outcome = Some(Outcome::Frozen);
-        }
+        self.set_outcome(w.id, Outcome::Frozen, rcv / 1024);
         if self.frozen.len() >= MAX_FROZEN && !self.frozen.contains_key(&w.host) {
             self.frozen.retain(|_, f| f.last.is_some_and(|l| now.saturating_duration_since(l) < FREEZE_KEEP));
         }
@@ -133,10 +163,16 @@ impl<A: Clone> Engine<A> {
         }
         self.flush_dns = true;
         let mut text = format!("заморозка: {} ({}) — сервер замолчал после {} КБ, приём {}", w.host, w.dst, rcv / 1024, w.tech);
-        if count >= FREEZE_TO_WARP && self.warp_step(&w.host) {
+        if count >= FREEZE_TO_WARP && !desync::is_video(w.tech) && self.warp_step(&w.host) {
             text.push_str(", дальше сайт пойдёт через WARP");
         } else if self.dns_alt {
             text.push_str(", попробую другой адрес сервера");
+        }
+        if let Some(name) = w.name {
+            text.push_str(&format!(", имя в фейке {name}"));
+            if self.name_stalled(&w.host, &w.dst, name, w.opened, rcv, now) {
+                text.push_str(" — остановка повторилась, для этого сайта и соседних адресов попробую другое имя");
+            }
         }
         if self.notes.len() < 1000 {
             self.notes.push(text);

@@ -364,7 +364,7 @@ mod tests {
         let up = rt.block_on(routes.warp(&t, SocketAddr::from(([127, 0, 0, 1], port))));
         assert!(up.is_some());
         assert_eq!(hits.load(std::sync::atomic::Ordering::Relaxed), 1);
-        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let closed = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap().local_addr().unwrap();
         assert!(rt.block_on(routes.warp(&t, closed)).is_none());
     }
 

@@ -1,7 +1,9 @@
+use super::control::{self, Control, Repeat};
 use super::gamefilter::GameFilter;
 use super::paths::Paths;
 use super::service::{self, ServiceState};
 use super::strategy::{self, Strategy};
+use super::volume::{self, Volume};
 use super::{kill_process, run_hidden};
 use std::fs;
 use std::os::windows::io::AsRawHandle;
@@ -19,6 +21,7 @@ use windows_sys::Win32::System::JobObjects::{
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const WORKERS: usize = 10;
 const ENGINE_WARMUP: Duration = Duration::from_secs(3);
+const REST: Duration = Duration::from_secs(5);
 pub const HOSTING: &str = "Хостинги";
 pub const MY_SITES: &str = "Мои сайты";
 
@@ -37,10 +40,7 @@ const FREEZE_SUITE: &[(&str, &str)] = &[
     ("Akamai", "https://www.lg.com/lg5-common-gp/library/jquery.min.js"),
     ("OVH", "https://proof.ovh.net/files/1Mb.dat"),
     ("CDN77", "https://cdn.eso.org/images/banner1920/eso2520a.jpg"),
-    (
-        "Contabo",
-        "https://cloudlets.io/wp-content/themes/Avada/includes/lib/assets/fonts/fontawesome/webfonts/fa-solid-900.woff2",
-    ),
+    ("Contabo", "https://www.cateringexner.cz/font/ebrima/ebrima.woff2"),
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,15 +67,20 @@ pub struct Check {
     pub code: u32,
     pub exit: i32,
     pub skipped: bool,
+    pub volume: Volume,
 }
 
 impl Check {
     pub fn failed() -> Check {
-        Check { ok: false, frozen: false, ms: 0, code: 0, exit: -1, skipped: false }
+        Check { ok: false, frozen: false, ms: 0, code: 0, exit: -1, skipped: false, volume: Volume::None }
     }
 
     pub fn skipped_from(base: &Check) -> Check {
         Check { skipped: true, ..base.clone() }
+    }
+
+    pub fn unproven(&self) -> bool {
+        !self.ok && self.volume.unproven()
     }
 
     pub fn counted(&self) -> bool {
@@ -85,8 +90,8 @@ impl Check {
     pub fn detail(&self) -> String {
         if self.skipped {
             "обход не трогает этот сайт".into()
-        } else if self.frozen {
-            "заморозка 16-20 КБ".into()
+        } else if let Some(v) = self.volume.text() {
+            if self.code > 0 { format!("HTTP {}, {v}", self.code) } else { v }
         } else if self.code > 0 && !self.ok {
             format!("HTTP {}, обрыв при загрузке", self.code)
         } else if self.code > 0 {
@@ -172,10 +177,11 @@ impl Outcome {
 
 #[derive(Clone, Debug)]
 pub enum Event {
-    Started { strategies: usize, checks: usize },
+    Started { strategies: usize, checks: usize, extra: usize },
     Phase { index: usize, name: String },
     Progress { done: usize },
     Done(Outcome),
+    Control(Control),
     Finished { cancelled: bool, restore: Option<Result<(), String>> },
     Failed(String),
     Lists { added: Vec<String>, open: Vec<String>, error: Option<String> },
@@ -194,7 +200,7 @@ pub fn noisy_checks(targets: &[Target], results: &[Outcome]) -> Vec<bool> {
         .enumerate()
         .map(|(i, t)| {
             let b = &base.checks[i];
-            if t.kind != CheckKind::Freeze || b.ok || b.frozen || runs.iter().any(|o| o.checks[i].frozen) {
+            if t.kind != CheckKind::Freeze || b.ok || b.frozen || b.unproven() || runs.iter().any(|o| o.checks[i].frozen) {
                 return false;
             }
             let tried: Vec<&&Outcome> = runs.iter().filter(|o| !o.checks[i].skipped).collect();
@@ -212,7 +218,7 @@ pub fn unreachable_checks(targets: &[Target], results: &[Outcome]) -> Vec<bool> 
     if runs.is_empty() {
         return none;
     }
-    let dead = |c: &Check| !c.ok && !c.frozen;
+    let dead = |c: &Check| !c.ok && !c.frozen && !c.unproven();
     (0..targets.len())
         .map(|i| {
             let tried: Vec<&&Outcome> = runs.iter().filter(|o| !o.checks[i].skipped).collect();
@@ -221,15 +227,44 @@ pub fn unreachable_checks(targets: &[Target], results: &[Outcome]) -> Vec<bool> 
         .collect()
 }
 
+pub fn unproven_checks(targets: &[Target], results: &[Outcome]) -> Vec<bool> {
+    let runs: Vec<&Outcome> = results.iter().filter(|o| o.error.is_none() && o.checks.len() == targets.len()).collect();
+    (0..targets.len())
+        .map(|i| {
+            let mut tried = runs.iter().map(|o| &o.checks[i]).filter(|c| !c.skipped);
+            runs.iter().any(|o| o.checks[i].unproven()) && tried.all(|c| !c.ok && !c.frozen)
+        })
+        .collect()
+}
+
+pub fn unproven_names(targets: &[Target], checks: &[Check]) -> Vec<String> {
+    targets.iter().zip(checks).filter(|(_, c)| c.ok && !c.skipped).filter_map(|(t, c)| c.volume.text().map(|v| format!("{} / {} ({v})", t.category, t.name))).collect()
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Choice {
     NoBlocks,
+    Unstable,
     Keep(Option<String>),
     Switch { path: PathBuf, name: String, from: Option<(String, usize)>, score: usize },
 }
 
-pub fn choose(targets: &[Target], results: &[Outcome], current: Option<&Path>) -> Choice {
-    let mask = either(&noisy_checks(targets, results), &unreachable_checks(targets, results));
+pub fn mask(targets: &[Target], results: &[Outcome], control: Option<&Control>) -> Vec<bool> {
+    let mask = either(&either(&noisy_checks(targets, results), &unreachable_checks(targets, results)), &unproven_checks(targets, results));
+    let base = results.iter().find(|o| o.path.is_none() && o.checks.len() == targets.len());
+    match (control, base) {
+        (Some(c), Some(b)) => either(&mask, &c.mask(&b.checks)),
+        _ => mask,
+    }
+}
+
+pub fn choose(targets: &[Target], results: &[Outcome], current: Option<&Path>, control: Option<&Control>) -> Choice {
+    if let (Some(c), Some(b)) = (control, results.iter().find(|o| o.path.is_none())) {
+        if c.spoiled(&b.checks) {
+            return Choice::Unstable;
+        }
+    }
+    let mask = mask(targets, results, control);
     let score = |o: &Outcome| o.clean_score(&mask);
     let ok: Vec<&Outcome> = results.iter().filter(|o| o.error.is_none() && o.checks.len() == targets.len()).collect();
     let Some(best) = ok.iter().copied().max_by_key(|o| (score(o), o.path.is_none(), std::cmp::Reverse(o.frozen()))) else {
@@ -414,7 +449,7 @@ pub fn blocked_sites(targets: &[Target], base: &[Check]) -> (Vec<String>, Vec<St
     let mut blocked: Vec<String> = Vec::new();
     let mut open: Vec<String> = Vec::new();
     for t in targets {
-        let failed = targets.iter().zip(base).any(|(u, c)| u.url == t.url && !c.ok);
+        let failed = targets.iter().zip(base).any(|(u, c)| u.url == t.url && !c.ok && !c.unproven());
         let side = if failed { &mut blocked } else { &mut open };
         if !side.contains(&t.url) {
             side.push(t.url.clone());
@@ -451,35 +486,43 @@ pub fn curl_available() -> bool {
     run_hidden("curl.exe", &["--version"]).0
 }
 
-fn parse_w(out: &str) -> (u32, u64, f64) {
+fn parse_w(out: &str) -> (u32, f64) {
     let mut it = out.split_whitespace();
     let code = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let size = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-    let time = it.next().and_then(|v| v.replace(',', ".").parse().ok()).unwrap_or(0.0);
-    (code, size, time)
+    let time = it.nth(1).and_then(|v| v.replace(',', ".").parse().ok()).unwrap_or(0.0);
+    (code, time)
 }
 
 pub fn judge(kind: CheckKind, exit: i32, w: &str) -> Check {
     let exit_ok = exit == 0;
-    let (code, size, time) = parse_w(w);
+    let (code, time) = parse_w(w);
     let ms = (time * 1000.0) as u32;
     match kind {
-        CheckKind::Tls12 | CheckKind::Tls13 => Check { ok: exit_ok && code > 0, frozen: false, ms, code, exit, skipped: false },
-        CheckKind::Quic => Check { ok: exit_ok, frozen: false, ms, code, exit, skipped: false },
-        CheckKind::Freeze => {
-            let kb = size as f64 / 1024.0;
-            let frozen = !exit_ok && (14.0..=22.0).contains(&kb);
-            Check { ok: code > 0 && (exit_ok || kb > 22.0), frozen, ms, code, exit, skipped: false }
-        }
+        CheckKind::Tls12 | CheckKind::Tls13 => Check { ok: exit_ok && code > 0, frozen: false, ms, code, exit, skipped: false, volume: Volume::None },
+        CheckKind::Quic => Check { ok: exit_ok, frozen: false, ms, code, exit, skipped: false, volume: Volume::None },
+        CheckKind::Freeze => Check::failed(),
     }
 }
 
+pub fn weigh(category: &str, run: volume::Run, v: Volume) -> Check {
+    let ok = match v {
+        Volume::Full(_) | Volume::Slow(_) => run.code > 0,
+        Volume::Short(_) => run.code > 0 && category != HOSTING,
+        _ => false,
+    };
+    Check { ok, frozen: matches!(v, Volume::Stalled(..)), ms: run.ms, code: run.code, exit: run.exit, skipped: false, volume: v }
+}
+
 pub(crate) fn run_check(t: &Target) -> Check {
+    if t.kind == CheckKind::Freeze {
+        let (run, v) = volume::settle(|| volume::download(&t.url));
+        return weigh(&t.category, run, v);
+    }
     let c = curl_check(t);
     if t.category == super::voice::CATEGORY && c.exit == 6 {
         return Check::skipped_from(&Check::failed());
     }
-    if t.kind == CheckKind::Freeze && !c.ok && !c.frozen { curl_check(t) } else { c }
+    c
 }
 
 pub const QUIC: &str = "QUIC";
@@ -502,13 +545,13 @@ pub fn quic_probe(host: &str) -> Option<Vec<u8>> {
 }
 
 fn quic_check(t: &Target) -> Check {
-    use std::net::{ToSocketAddrs, UdpSocket};
+    use std::net::ToSocketAddrs;
     let host = host_of(&t.url);
     let start = Instant::now();
-    let done = |ok: bool, exit: i32| Check { ok, frozen: false, ms: start.elapsed().as_millis() as u32, code: 0, exit, skipped: false };
+    let done = |ok: bool, exit: i32| Check { ok, frozen: false, ms: start.elapsed().as_millis() as u32, code: 0, exit, skipped: false, volume: Volume::None };
     let Some(addr) = (host.as_str(), 443).to_socket_addrs().ok().and_then(|mut a| a.find(|x| x.is_ipv4())) else { return done(false, 6) };
     let Some(pkt) = quic_probe(&host) else { return done(false, -1) };
-    let Ok(sock) = UdpSocket::bind("0.0.0.0:0") else { return done(false, 7) };
+    let Ok(sock) = rayoflight::ports::udp(std::net::Ipv4Addr::UNSPECIFIED) else { return done(false, 7) };
     if sock.connect(addr).is_err() {
         return done(false, 7);
     }
@@ -595,7 +638,7 @@ fn hello_check(t: &Target) -> Check {
         Ok(_) => (true, 0),
         Err(e) => (false, e),
     };
-    Check { ok, frozen: false, ms: ms as u32, code: 0, exit, skipped: false }
+    Check { ok, frozen: false, ms: ms as u32, code: 0, exit, skipped: false, volume: Volume::None }
 }
 
 fn curl_check(t: &Target) -> Check {
@@ -609,16 +652,7 @@ fn curl_check(t: &Target) -> Check {
     match t.kind {
         CheckKind::Tls12 => args.extend(["-I", "-m", "5", "--tlsv1.2", "--tls-max", "1.2", "-w", "%{http_code} 0 %{time_total}"]),
         CheckKind::Tls13 => args.extend(["-I", "-m", "5", "--tlsv1.3", "-w", "%{http_code} 0 %{time_total}"]),
-        CheckKind::Freeze => args.extend([
-            "-L",
-            "-m",
-            "6",
-            "--range",
-            "0-262143",
-            "-w",
-            "%{http_code} %{size_download} %{time_total}",
-        ]),
-        CheckKind::Quic => {}
+        CheckKind::Freeze | CheckKind::Quic => {}
     }
     args.push(&t.url);
     let out = Command::new("curl.exe").args(&args).creation_flags(CREATE_NO_WINDOW).output();
@@ -827,6 +861,7 @@ pub fn run(
     targets: Vec<Target>,
     game_filter: GameFilter,
     add_to: Vec<PathBuf>,
+    thorough: bool,
     cancel: Arc<AtomicBool>,
     emit: impl Fn(Event) + Sync,
 ) {
@@ -841,9 +876,11 @@ pub fn run(
     }
     stop_engine(None);
     let targets = Arc::new(targets);
-    emit(Event::Started { strategies: strategies.len(), checks: targets.len() });
+    let extra = if thorough { 2 + control::FINALISTS.min(strategies.len()) } else { 1 };
+    emit(Event::Started { strategies: strategies.len(), checks: targets.len(), extra });
 
     emit(Event::Phase { index: 0, name: "Без обхода".into() });
+    flush_dns();
     let base = run_suite(&targets, &cancel, &emit);
     let hosting_ips = resolve_hosting(&targets);
     let mut cover = super::coverage::Cache::default();
@@ -858,51 +895,28 @@ pub fn run(
         }
     }
 
+    let mut results = vec![Outcome { name: "Без обхода".into(), path: None, error: None, checks: base.clone(), ray: None }];
+    let mut skips: Vec<Vec<bool>> = Vec::new();
+    let bench = Bench { paths: &paths, game_filter: &game_filter, targets: &targets, base: &base, cancel: &cancel };
     for (i, s) in strategies.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             break;
         }
         emit(Event::Phase { index: i + 1, name: s.name.clone() });
-        let _ = take_ray_summary();
-        let mut outcome = Outcome { name: s.name.clone(), path: Some(s.path.clone()), error: None, checks: Vec::new(), ray: None };
         let skip = strategy::extract_args(s, &paths, &game_filter)
             .map(|a| coverage_skips(&targets, &hosting_ips, &a, &mut cover))
             .unwrap_or_else(|_| vec![false; targets.len()]);
-        match start_engine(&paths, s, &game_filter, false) {
-            Ok(mut child) => match warm_up(&mut child, &s.name, &cancel) {
-                Ok(()) => {
-                    outcome.checks = run_suite_skipping(&targets, &skip, &base, &cancel, &emit, WORKERS);
-                    recheck(&targets, &base, &mut outcome.checks, &cancel);
-                    if blackout(&base, &outcome.checks) && !cancel.load(Ordering::Relaxed) {
-                        stop_engine(Some(child));
-                        child = match start_engine(&paths, s, &game_filter, false) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                outcome.error = Some(e.to_string());
-                                emit(Event::Done(Outcome { checks: vec![Check::failed(); targets.len()], ..outcome }));
-                                continue;
-                            }
-                        };
-                        if warm_up(&mut child, &s.name, &cancel).is_ok() {
-                            outcome.checks = run_suite_skipping(&targets, &skip, &base, &cancel, &emit, WORKERS);
-                            recheck(&targets, &base, &mut outcome.checks, &cancel);
-                        }
-                    }
-                    stop_engine(Some(child));
-                }
-                Err(e) => {
-                    outcome.error = Some(e);
-                    stop_engine(Some(child));
-                }
-            },
-            Err(e) => outcome.error = Some(e.to_string()),
-        }
-        if outcome.error.is_some() {
-            outcome.checks = vec![Check::failed(); targets.len()];
-        }
-        outcome.ray = take_ray_summary().filter(|_| s.ray.is_some());
+        let outcome = bench.measure(s, &skip, &emit);
+        skips.push(skip);
         if !cancel.load(Ordering::Relaxed) || outcome.error.is_some() {
+            results.push(outcome.clone());
             emit(Event::Done(outcome));
+        }
+    }
+    if !cancel.load(Ordering::Relaxed) && results.len() == strategies.len() + 1 {
+        let control = bench.control(&strategies, &skips, &results, thorough, &emit);
+        if !cancel.load(Ordering::Relaxed) {
+            emit(Event::Control(control));
         }
     }
     stop_engine(None);
@@ -913,13 +927,135 @@ pub fn run(
     emit(Event::Finished { cancelled: cancel.load(Ordering::Relaxed), restore });
 }
 
+fn flush_dns() {
+    let _ = run_hidden("ipconfig", &["/flushdns"]);
+}
+
+fn rest(time: Duration, cancel: &AtomicBool) {
+    let end = Instant::now() + time;
+    while Instant::now() < end && !cancel.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+struct Bench<'a> {
+    paths: &'a Paths,
+    game_filter: &'a GameFilter,
+    targets: &'a Arc<Vec<Target>>,
+    base: &'a [Check],
+    cancel: &'a Arc<AtomicBool>,
+}
+
+impl Bench<'_> {
+    fn stopped(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+
+    fn pass(&self, skip: &[bool], emit: &(impl Fn(Event) + Sync)) -> Vec<Check> {
+        let mut checks = run_suite_skipping(self.targets, skip, self.base, self.cancel, emit, WORKERS);
+        recheck(self.targets, self.base, &mut checks, self.cancel);
+        checks
+    }
+
+    fn try_engine(&self, s: &Strategy, skip: &[bool], emit: &(impl Fn(Event) + Sync)) -> Result<Vec<Check>, String> {
+        let mut child = start_engine(self.paths, s, self.game_filter, false).map_err(|e| e.to_string())?;
+        if let Err(e) = warm_up(&mut child, &s.name, self.cancel) {
+            stop_engine(Some(child));
+            return Err(e);
+        }
+        let mut checks = self.pass(skip, emit);
+        if blackout(self.base, &checks) && !self.stopped() {
+            stop_engine(Some(child));
+            child = start_engine(self.paths, s, self.game_filter, false).map_err(|e| e.to_string())?;
+            if warm_up(&mut child, &s.name, self.cancel).is_ok() {
+                checks = self.pass(skip, emit);
+            }
+        }
+        stop_engine(Some(child));
+        Ok(checks)
+    }
+
+    fn measure(&self, s: &Strategy, skip: &[bool], emit: &(impl Fn(Event) + Sync)) -> Outcome {
+        let _ = take_ray_summary();
+        let (error, checks) = match self.try_engine(s, skip, emit) {
+            Ok(checks) => (None, checks),
+            Err(e) => (Some(e), vec![Check::failed(); self.targets.len()]),
+        };
+        let ray = take_ray_summary().filter(|_| s.ray.is_some());
+        Outcome { name: s.name.clone(), path: Some(s.path.clone()), error, checks, ray }
+    }
+
+    fn idle(&self, emit: &(impl Fn(Event) + Sync)) -> Result<Vec<Check>, String> {
+        let ray = super::ray::exe(self.paths).ok_or("нет RayOfLight.exe")?;
+        let args = super::ray::idle_args(self.paths);
+        let mut child = start_raw(&ray, &self.paths.bin(), &args, control::IDLE).map_err(|e| e.to_string())?;
+        let checks = warm_up(&mut child, control::IDLE, self.cancel).map(|()| {
+            flush_dns();
+            self.settled(emit)
+        });
+        stop_engine(Some(child));
+        checks
+    }
+
+    fn settled(&self, emit: &(impl Fn(Event) + Sync)) -> Vec<Check> {
+        let mut now = run_suite(self.targets, self.cancel, emit);
+        let again = control::changed(self.base, &now);
+        if again.is_empty() || self.stopped() {
+            return now;
+        }
+        rest(Duration::from_secs(2), self.cancel);
+        let fresh: Vec<(usize, Check)> = std::thread::scope(|s| {
+            let jobs: Vec<_> = again.iter().map(|&i| s.spawn(move || (i, run_check(&self.targets[i])))).collect();
+            jobs.into_iter().filter_map(|j| j.join().ok()).collect()
+        });
+        for (i, c) in fresh {
+            if c.ok == self.base[i].ok || c.unproven() {
+                now[i] = c;
+            }
+        }
+        now
+    }
+
+    fn control(&self, strategies: &[Strategy], skips: &[Vec<bool>], results: &[Outcome], thorough: bool, emit: &(impl Fn(Event) + Sync)) -> Control {
+        let mut out = Control::default();
+        let mut index = strategies.len() + 1;
+        if thorough {
+            for i in control::finalists(self.targets, results) {
+                let s = &strategies[i - 1];
+                emit(Event::Phase { index, name: format!("Ещё раз: {}", s.name) });
+                index += 1;
+                rest(REST, self.cancel);
+                if self.stopped() {
+                    return out;
+                }
+                let o = self.measure(s, &skips[i - 1], emit);
+                out.repeats.push(Repeat { path: s.path.clone(), name: s.name.clone(), error: o.error, checks: o.checks });
+            }
+            emit(Event::Phase { index: strategies.len() + 1 + control::FINALISTS.min(strategies.len()), name: control::IDLE.into() });
+            rest(REST, self.cancel);
+            if self.stopped() {
+                return out;
+            }
+            out.idle = Some(self.idle(emit));
+            index = strategies.len() + 2 + control::FINALISTS.min(strategies.len());
+        }
+        emit(Event::Phase { index, name: control::AFTER.into() });
+        rest(REST, self.cancel);
+        if !self.stopped() {
+            flush_dns();
+            out.after = self.settled(emit);
+        }
+        out
+    }
+}
+
 fn regressions(base: &[Check], checks: &[Check]) -> Vec<usize> {
     (0..checks.len().min(base.len())).filter(|&i| base[i].ok && !checks[i].ok && !checks[i].skipped).collect()
 }
 
 fn blackout(base: &[Check], checks: &[Check]) -> bool {
     let tried: Vec<&Check> = checks.iter().filter(|c| !c.skipped).collect();
-    base.iter().any(|c| c.ok) && !tried.is_empty() && tried.iter().all(|c| !c.ok)
+    base.iter().any(|c| c.ok) && !tried.is_empty() && tried.iter().all(|c| !c.ok && !c.unproven())
 }
 
 fn recheck(targets: &[Target], base: &[Check], checks: &mut [Check], cancel: &AtomicBool) {
@@ -952,7 +1088,7 @@ mod tests {
             t("https://store.steampowered.com", CheckKind::Tls12),
             t("https://store.steampowered.com", CheckKind::Tls13),
         ];
-        let c = |ok: bool| Check { ok, frozen: false, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false };
+        let c = |ok: bool| Check { ok, frozen: false, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false, volume: Volume::None };
         let (blocked, open) = blocked_sites(&targets, &[c(true), c(false), c(true), c(true)]);
         assert_eq!(blocked, vec!["https://soundcloud.com".to_string()]);
         assert_eq!(open, vec!["https://store.steampowered.com".to_string()]);
@@ -963,7 +1099,7 @@ mod tests {
     fn skipped_checks_do_not_count() {
         let t = |name: &str| Target { name: name.into(), category: HOSTING.into(), url: format!("https://{name}/"), kind: CheckKind::Freeze };
         let targets = vec![t("a.com"), t("b.com")];
-        let ok = Check { ok: true, frozen: false, ms: 10, code: 200, exit: 0, skipped: false };
+        let ok = Check { ok: true, frozen: false, ms: 10, code: 200, exit: 0, skipped: false, volume: Volume::None };
         let dead = Check::failed();
         let out = |path: Option<&str>, checks: Vec<Check>| Outcome { name: "s".into(), path: path.map(PathBuf::from), error: None, checks, ray: None };
         let general = out(Some("g"), vec![Check::skipped_from(&ok), Check::skipped_from(&dead)]);
@@ -998,7 +1134,7 @@ mod tests {
 
     #[test]
     fn regressions_and_blackouts() {
-        let c = |ok: bool| Check { ok, frozen: false, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false };
+        let c = |ok: bool| Check { ok, frozen: false, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false, volume: Volume::None };
         let base = vec![c(true), c(false), c(true)];
         assert_eq!(regressions(&base, &[c(false), c(false), c(true)]), vec![0]);
         assert!(blackout(&base, &[c(false), c(false), c(false)]));
@@ -1010,7 +1146,7 @@ mod tests {
     fn lucky_timeouts_are_noise() {
         let t = |name: &str, kind| Target { name: name.into(), category: "x".into(), url: String::new(), kind };
         let targets = vec![t("yt", CheckKind::Tls12), t("cdn77", CheckKind::Freeze), t("hetzner", CheckKind::Freeze)];
-        let c = |ok: bool, frozen: bool| Check { ok, frozen, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false };
+        let c = |ok: bool, frozen: bool| Check { ok, frozen, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false, volume: Volume::None };
         let run = |name: &str, yt, cdn, het| Outcome {
             name: name.into(),
             path: Some(PathBuf::from(name)),
@@ -1034,7 +1170,7 @@ mod tests {
     fn blocked_everywhere_is_marked() {
         let t = |name: &str| Target { name: name.into(), category: "x".into(), url: String::new(), kind: CheckKind::Freeze };
         let targets = vec![t("yt"), t("cdn77"), t("frozen"), t("ok")];
-        let c = |ok: bool, frozen: bool| Check { ok, frozen, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false };
+        let c = |ok: bool, frozen: bool| Check { ok, frozen, ms: 10, code: if ok { 200 } else { 0 }, exit: if ok { 0 } else { 28 }, skipped: false, volume: Volume::None };
         let out = |path: Option<&str>, checks: Vec<Check>| Outcome { name: "s".into(), path: path.map(PathBuf::from), error: None, checks, ray: None };
         let base = out(None, vec![c(false, false), c(false, false), c(false, true), c(true, false)]);
         let a = out(Some("a"), vec![c(true, false), c(false, false), c(false, true), c(true, false)]);
@@ -1078,12 +1214,20 @@ mod tests {
         assert!(judge(CheckKind::Tls13, 0, "200 0 0.150").ok);
         assert_eq!(judge(CheckKind::Tls13, 0, "200 0 0,150").ms, 150);
         assert!(!judge(CheckKind::Tls12, 28, "000 0 5.0").ok);
-        let f = judge(CheckKind::Freeze, 28, "206 17408 6.0");
-        assert!(!f.ok && f.frozen);
-        let e = judge(CheckKind::Freeze, 28, "000 0 6.0");
-        assert!(!e.ok && !e.frozen);
-        assert!(judge(CheckKind::Freeze, 0, "206 262144 1.2").ok);
-        assert!(judge(CheckKind::Freeze, 28, "206 81506 8.0").ok);
+        let run = |code: u32| volume::Run { step: volume::Step::Dead, code, exit: 0, ms: 10 };
+        assert!(weigh(HOSTING, run(206), Volume::Full(262_144)).ok);
+        assert!(weigh(HOSTING, run(206), Volume::Slow(81_506)).ok, "медленная загрузка — не остановка");
+        for n in [17_408, 24_000, 27_380, 33_304, 90_000] {
+            let c = weigh(HOSTING, run(206), Volume::Stalled(n, n));
+            assert!(!c.ok && c.frozen && !c.unproven(), "{n}");
+        }
+        let gone = weigh(HOSTING, run(404), Volume::Short(355));
+        assert!(!gone.ok && !gone.frozen && gone.unproven());
+        assert_eq!(gone.detail(), "HTTP 404, объём не проверен: ответ всего 1 КБ");
+        let site = weigh(MY_SITES, run(200), Volume::Short(9000));
+        assert!(site.ok && !site.unproven(), "маленький сайт открылся целиком");
+        let none = weigh(HOSTING, volume::Run { step: volume::Step::Dead, code: 0, exit: 28, ms: 10 }, Volume::None);
+        assert!(!none.ok && !none.frozen && !none.unproven());
     }
 
     #[test]
@@ -1107,10 +1251,41 @@ mod tests {
     fn missing_addresses_are_found() {
         let m = unresolved(&["localhost".to_string(), "no-such-host.invalid".to_string()]);
         assert_eq!(m, vec!["no-such-host.invalid".to_string()]);
-        let c = |exit: i32| Check { ok: false, frozen: false, ms: 0, code: 0, exit, skipped: false };
+        let c = |exit: i32| Check { ok: false, frozen: false, ms: 0, code: 0, exit, skipped: false, volume: Volume::None };
         let o = |a: i32, b: i32| Outcome { name: "x".into(), path: None, error: None, checks: vec![c(a), c(b)], ray: None };
         assert_eq!(dns_failures(&[o(6, 28), o(6, 28)], &[true, true]), vec![true, false]);
         assert_eq!(dns_failures(&[o(6, 6), o(28, 6)], &[true, false]), vec![false, false]);
+    }
+
+    #[test]
+    fn unproven_downloads_are_neither_blocks_nor_wins() {
+        let t = |name: &str| Target { name: name.into(), category: HOSTING.into(), url: format!("https://{name}/"), kind: CheckKind::Freeze };
+        let targets = vec![t("gone"), t("mixed"), t("dead")];
+        let c = |v: Volume| weigh(HOSTING, volume::Run { step: volume::Step::Dead, code: if v == Volume::None { 0 } else { 206 }, exit: 0, ms: 10 }, v);
+        let o = |path: Option<&str>, v: [Volume; 3]| Outcome { name: "x".into(), path: path.map(PathBuf::from), error: None, checks: v.map(&c).to_vec(), ray: None };
+        let (short, full, none) = (Volume::Short(355), Volume::Full(262_144), Volume::None);
+        let results = vec![o(None, [short, short, none]), o(Some("a"), [short, full, none]), o(Some("b"), [none, short, none])];
+        assert_eq!(unproven_checks(&targets, &results), vec![true, false, false]);
+        assert_eq!(unreachable_checks(&targets, &results), vec![false, false, true]);
+        assert_eq!(blocked_sites(&targets, &results[0].checks).0, vec!["https://dead/".to_string()], "файл удалён — сайт не заблокирован");
+        assert!(!blackout(&[c(full)], &[c(short)]));
+        let shown = unproven_names(&targets, &[c(full), c(Volume::Slow(81_506)), c(short)]);
+        assert_eq!(shown, vec!["Хостинги / mixed (медленно, но загрузка шла (80 КБ))".to_string()]);
+    }
+
+    #[test]
+    #[ignore]
+    fn every_hosting_file_is_big_enough_live() {
+        let bad: Vec<String> = FREEZE_SUITE
+            .iter()
+            .filter_map(|(name, url)| {
+                let t = Target { name: name.to_string(), category: HOSTING.into(), url: url.to_string(), kind: CheckKind::Freeze };
+                let c = run_check(&t);
+                println!("{name}: {:?} {} мс, {}", c.volume, c.ms, c.code);
+                (!c.ok).then(|| format!("{name}: {}", c.detail()))
+            })
+            .collect();
+        assert!(bad.is_empty(), "{bad:?}");
     }
 
     #[test]
@@ -1133,7 +1308,7 @@ mod tests {
     #[test]
     fn outcome_scores() {
         let targets = parse_targets("### A\nA = \"https://a.com\"\n### B\nB = \"https://b.com\"\n");
-        let c = |ok, ms| Check { ok, frozen: false, ms, code: 0, exit: 0, skipped: false };
+        let c = |ok, ms| Check { ok, frozen: false, ms, code: 0, exit: 0, skipped: false, volume: Volume::None };
         let o = Outcome { name: "x".into(), path: None, error: None, checks: vec![c(true, 100), c(true, 300), c(false, 0), c(true, 200)], ray: None };
         assert_eq!(o.score(), (3, 4));
         assert_eq!(o.category(&targets, "B"), (1, 2));

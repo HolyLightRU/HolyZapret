@@ -145,6 +145,16 @@ impl Clock {
         Clock { freq: freq.max(1) }
     }
 
+    pub fn stamp_us(&self, stamp: i64) -> u64 {
+        (stamp.max(0) as u128 * 1_000_000 / self.freq as u128) as u64
+    }
+
+    pub fn now_us(&self) -> u64 {
+        let mut now = 0i64;
+        unsafe { QueryPerformanceCounter(&mut now) };
+        self.stamp_us(now)
+    }
+
     pub fn since_us(&self, stamp: i64) -> Option<u64> {
         let mut now = 0i64;
         unsafe { QueryPerformanceCounter(&mut now) };

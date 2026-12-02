@@ -167,7 +167,7 @@ mod tests {
     use std::io::Write;
 
     fn server(data: Vec<u8>, stall_after: Option<usize>) -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let mut first = true;

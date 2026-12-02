@@ -6,7 +6,7 @@ use winreg::RegKey;
 use winreg::enums::HKEY_CURRENT_USER;
 
 const KEY: &str = r"Software\HolyZapret";
-const RULE: &str = "HolyZapret LAN proxy";
+pub const RULE: &str = "HolyZapret LAN proxy";
 static PROXY: Mutex<Option<Handle>> = Mutex::new(None);
 static FIREWALL_ERROR: Mutex<Option<String>> = Mutex::new(None);
 

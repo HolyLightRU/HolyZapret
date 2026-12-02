@@ -24,7 +24,8 @@ serde_json = "1.0.154"
 tray-icon = "0.26.1"
 ureq = "3.5.2"
 window-vibrancy = "0.8.1"
-windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi"] }
+windows = { version = "0.62.2", default-features = false, features = ["std", "Networking_Connectivity", "Networking_NetworkOperators"] }
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging", "Win32_Foundation", "Win32_Graphics_Dwm", "Win32_UI_Controls", "Win32_System_SystemInformation", "Win32_System_JobObjects", "Win32_Security", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Power", "Win32_System_Services", "Win32_Storage_FileSystem", "Win32_UI_Shell", "Win32_System_LibraryLoader", "Win32_NetworkManagement_IpHelper", "Win32_NetworkManagement_Ndis", "Win32_Networking_WinSock", "Win32_UI_Input_KeyboardAndMouse", "Win32_Graphics_Gdi"] }
 winreg = "0.56.0"
 zip = { version = "9.8.1", default-features = false, features = ["deflate"] }
 
@@ -50,4 +51,4 @@ incremental = true
 members = ["rayoflight"]
 
 [workspace.package]
-version = "3.3.0"
+version = "3.4.0"

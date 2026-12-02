@@ -1,3 +1,5 @@
+use crate::gateway::Side;
+use crate::vtest;
 use crate::desync::Config;
 use crate::guard::{self, Pulse};
 use crate::flows::{Action, Engine, Lists, Mode, QuicCfg, QuicMode, Stats};
@@ -41,9 +43,11 @@ pub struct Args {
     pub memory: Option<PathBuf>,
     pub forward_watch: bool,
     pub forward: bool,
+    pub hotspot: bool,
     pub warp: Option<u16>,
     pub warp_force: Vec<String>,
     pub dns: bool,
+    pub video: Option<String>,
 }
 
 pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -68,7 +72,9 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
     let mut memory = None;
     let mut forward_watch = false;
     let mut dns = false;
+    let mut video = None;
     let mut forward = false;
+    let mut hotspot = false;
     let mut warp = None;
     let mut warp_force = Vec::new();
     let mut it = args.into_iter();
@@ -91,6 +97,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--dry-run" => dry_run = true,
             "--forward-watch" => forward_watch = true,
             "--forward" => forward = true,
+            "--hotspot" => hotspot = true,
             "--warp" => warp = Some(value()?.parse().map_err(|_| "--warp должен быть номером порта прокси WARP".to_string())?),
             "--warp-force" => warp_force.push(value()?),
             "--app-all" => app_all.push(value()?),
@@ -99,6 +106,13 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--follow" => follow = Some(value()?),
             "--service" => service = true,
             "--dns" => dns = true,
+            "--video" => {
+                let v = value()?.to_lowercase();
+                if crate::desync::video(&v).is_none() && v != crate::ws::AUTO {
+                    return Err(format!("неизвестный режим видео {v}: auto, ws, ws2"));
+                }
+                video = Some(v);
+            }
             "--stamp" | "--config" => {
                 value()?;
             }
@@ -129,7 +143,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             other => return Err(format!("неизвестный параметр {other}")),
         }
     }
-    Ok(Args { bin: bin.ok_or("не указан --bin")?, lists: lists.ok_or("не указан --lists")?, priority, log, dry_run, app_all, app_skip, verbose, follow, service, live, live_ms, quic, autolist, own, game_tcp, game_udp, experiment, memory, forward_watch, forward, warp, warp_force, dns })
+    Ok(Args { bin: bin.ok_or("не указан --bin")?, lists: lists.ok_or("не указан --lists")?, priority, log, dry_run, app_all, app_skip, verbose, follow, service, live, live_ms, quic, autolist, own, game_tcp, game_udp, experiment, memory, forward_watch, forward, hotspot, warp, warp_force, dns, video })
 }
 
 pub fn config_path(args: &[String]) -> Option<PathBuf> {
@@ -190,6 +204,8 @@ fn port_clause(field: &str, ranges: &[(u16, u16)]) -> Vec<String> {
     ranges.iter().map(|(a, b)| if a == b { format!("{field} == {a}") } else { format!("({field} >= {a} and {field} <= {b})") }).collect()
 }
 
+pub const QUIC_WHAT: &str = "(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xCF)";
+
 fn filter_what(quic: bool, own: &Own, game_tcp: &Ports, game_udp: &Ports) -> String {
     let mut tcp_ports = vec!["tcp.DstPort == 443".to_string()];
     if own.http || own.myip_tcp {
@@ -210,7 +226,7 @@ fn filter_what(quic: bool, own: &Own, game_tcp: &Ports, game_udp: &Ports) -> Str
     let tcp = if tcp_ports.len() == 1 { format!("tcp and {} and {flags}", tcp_ports[0]) } else { format!("tcp and ({}) and {flags}", tcp_ports.join(" or ")) };
     let mut udp: Vec<String> = Vec::new();
     if quic {
-        udp.push("(udp and udp.DstPort == 443 and udp.PayloadLength >= 1200 and udp.Payload[0] >= 0xC0 and udp.Payload[0] <= 0xCF)".into());
+        udp.push(QUIC_WHAT.into());
     }
     if own.voice {
         let ports = port_clause("udp.DstPort", &profiles::VOICE).join(" or ");
@@ -229,6 +245,11 @@ pub fn filter_for(quic: bool, own: &Own, game_tcp: &Ports, game_udp: &Ports) -> 
 pub fn forward_filter(quic: bool, own: &Own, game_tcp: &Ports, game_udp: &Ports) -> String {
     let (v4, v6) = local_parts();
     format!("!impostor and {} and ((ip and {v4}) or (ipv6 and {v6}))", filter_what(quic, own, game_tcp, game_udp))
+}
+
+pub fn public_v4(args: &Args) -> String {
+    let (v4, _) = local_parts();
+    format!("{} and {v4}", filter_what(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp))
 }
 
 pub fn forward_lists(args: &Args) -> Lists {
@@ -309,6 +330,9 @@ pub fn stats_line(s: &Stats, flows: usize) -> String {
     if s.resent > 0 {
         l.push_str(&format!(", повторов ClientHello с обходом {}", s.resent));
     }
+    if s.name_late > 0 {
+        l.push_str(&format!(", имя сайта не в первом пакете {} (разрезано по имени {})", s.name_late, s.name_cut));
+    }
     if s.answered + s.reset + s.silent + s.frozen > 0 {
         l.push_str(&format!("; итоги: ответ {}, сброс {}, тишина {}", s.answered, s.reset, s.silent));
         if s.frozen > 0 {
@@ -330,7 +354,7 @@ pub fn stats_line(s: &Stats, flows: usize) -> String {
     l
 }
 
-fn esc(s: &str) -> String {
+pub(crate) fn esc(s: &str) -> String {
     let mut o = String::with_capacity(s.len() + 2);
     for c in s.chars() {
         match c {
@@ -343,7 +367,7 @@ fn esc(s: &str) -> String {
     o
 }
 
-fn opt(v: &Option<String>) -> String {
+pub(crate) fn opt(v: &Option<String>) -> String {
     v.as_deref().map(|s| format!("\"{}\"", esc(s))).unwrap_or_else(|| "null".into())
 }
 
@@ -395,11 +419,18 @@ pub fn live_json(s: &Stats, flows: usize, recent: &std::collections::VecDeque<cr
     )
 }
 
+const TCP_REPLY: &str = "tcp and tcp.SrcPort == 443 and ((tcp.Syn and tcp.Ack) or tcp.Rst or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02))";
+const QUIC_REPLY: &str = "(udp and udp.SrcPort == 443 and udp.PayloadLength > 6 and udp.Payload[0] >= 0xC0)";
+
+pub fn inbound_what(quic: bool) -> String {
+    if quic { format!("(({TCP_REPLY}) or {QUIC_REPLY})") } else { format!("({TCP_REPLY})") }
+}
+
 pub fn inbound_filter(quic: bool, game_udp: Option<&Ports>) -> String {
-    let tcp = "tcp and tcp.SrcPort == 443 and ((tcp.Syn and tcp.Ack) or tcp.Rst or (tcp.PayloadLength > 5 and tcp.Payload[0] == 0x16 and tcp.Payload[5] == 0x02))";
+    let tcp = TCP_REPLY;
     let mut parts = vec![format!("({tcp})")];
     if quic {
-        parts.push("(udp and udp.SrcPort == 443 and udp.PayloadLength > 6 and udp.Payload[0] >= 0xC0)".into());
+        parts.push(QUIC_REPLY.into());
     }
     if let Some(ports) = game_udp.filter(|p| !p.is_empty()) {
         let (v4, v6) = local_parts();
@@ -433,6 +464,96 @@ fn write_live(path: &Path, text: &str) {
     let tmp = path.with_extension("tmp");
     if std::fs::write(&tmp, text).is_ok() {
         let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+fn obey(order: crate::problem::Order, dir: &Path, engine: &Mutex<Engine<Address>>, log: &Log, dns: bool) -> bool {
+    use crate::problem::{Order, Quic};
+    match order {
+        Order::Start { token, app } => {
+            if let Ok(mut e) = engine.lock() {
+                e.trace_start(&token, &app, Instant::now());
+            }
+            log.line(&format!("запись проблемы начата: {app}"));
+            if dns {
+                std::thread::spawn(crate::dns::flush_cache);
+            }
+            false
+        }
+        Order::Stop(token) => {
+            if let Ok(mut e) = engine.lock() {
+                e.trace_stop(&token, Instant::now());
+            }
+            false
+        }
+        Order::Cancel(token) => {
+            if let Ok(mut e) = engine.lock() {
+                e.trace_cancel(&token);
+            }
+            false
+        }
+        Order::Retry { token, sites } => {
+            let changed: Vec<(String, &str, &str)> = engine
+                .lock()
+                .map(|mut e| sites.into_iter().filter_map(|(h, t)| e.retry_site(&h, &t).map(|(from, to)| (h, from, to))).collect())
+                .unwrap_or_default();
+            for (h, from, to) in &changed {
+                log.line(&format!("приём подбирается заново: {h} — был {from}, теперь {to}"));
+            }
+            write_live(&dir.join(crate::problem::RESULT_FILE), &crate::problem::retry_json(&token, &changed));
+            !changed.is_empty()
+        }
+        Order::Quic { token, what, sites } => {
+            let done = engine.lock().is_ok_and(|mut e| match what {
+                Quic::Try => e.quic_try(&sites, Instant::now()),
+                Quic::Keep => e.quic_keep(&sites),
+                Quic::Back => {
+                    e.quic_back(&sites);
+                    true
+                }
+            });
+            let text = match (what, done) {
+                (_, false) => "QUIC для сайтов изменить не удалось",
+                (Quic::Try, _) => "QUIC временно отключён для сайтов",
+                (Quic::Keep, _) => "QUIC отключён для сайтов, запомнено",
+                (Quic::Back, _) => "QUIC снова включён для сайтов",
+            };
+            log.line(&format!("{text}: {}", sites.join(", ")));
+            write_live(&dir.join(crate::problem::RESULT_FILE), &crate::problem::quic_json(&token, done));
+            done && what != Quic::Try
+        }
+        Order::Video { token, mode } => {
+            let file = dir.join(vtest::RESULT_FILE);
+            match mode.filter(|_| guard::TEST) {
+                Some(m) => {
+                    log.line(&format!("проверка видео: включаю режим {}", m.name()));
+                    if vtest::state().begin(&token, m, Instant::now()) {
+                        vtest::servers().clear();
+                    }
+                }
+                None if mode.is_some() => write_live(&file, &vtest::off_json(&token, false)),
+                None => {
+                    if vtest::state().end(&token) {
+                        log.line("проверка видео закончена, возвращаю обычные настройки");
+                    } else {
+                        write_live(&file, &vtest::off_json(&token, true));
+                    }
+                }
+            }
+            false
+        }
+    }
+}
+
+fn watch_network(net: &crate::tunnel::Network, was: &mut bool, log: &Log) {
+    let on = !net.tunnel.is_empty();
+    if on != *was {
+        *was = on;
+        log.line(if on {
+            "подключён WARP: результаты соединений через него самоподстройка не запоминает"
+        } else {
+            "WARP отключён: самоподстройка снова запоминает результаты"
+        });
     }
 }
 
@@ -503,6 +624,12 @@ pub fn run_config(path: PathBuf) -> Result<(), String> {
 
 fn run_with(args: Args, config: Option<(PathBuf, String)>) -> Result<(), String> {
     let log = Arc::new(Log::open(args.log.as_deref()));
+    let result = run_all(args, config, &log);
+    crate::ws::close_left(&log);
+    result
+}
+
+fn run_all(args: Args, config: Option<(PathBuf, String)>, log: &Arc<Log>) -> Result<(), String> {
     log.line(&format!("RayOfLight {} запускается", env!("CARGO_PKG_VERSION")));
     let hook_log = log.clone();
     std::panic::set_hook(Box::new(move |info| {
@@ -514,7 +641,7 @@ fn run_with(args: Args, config: Option<(PathBuf, String)>) -> Result<(), String>
     let mut config = config;
     let mut reloaded = false;
     loop {
-        match run_logged(&args, &log, config.as_ref()) {
+        match run_logged(&args, log, config.as_ref()) {
             Ok(None) => return Ok(()),
             Ok(Some((a, t))) => {
                 args = a;
@@ -529,13 +656,14 @@ fn run_with(args: Args, config: Option<(PathBuf, String)>) -> Result<(), String>
                     return Err(e);
                 }
                 log.line("жду исправленных настроек, перехват выключен");
+                crate::ws::close_left(log);
                 let mut bad = None;
                 loop {
                     if sys::stopping() {
                         return Ok(());
                     }
                     std::thread::sleep(guard::POLL);
-                    if let Some((a, t)) = changed_config(config.as_ref(), &mut bad, &log) {
+                    if let Some((a, t)) = changed_config(config.as_ref(), &mut bad, log) {
                         args = a;
                         if let Some(c) = config.as_mut() {
                             c.1 = t;
@@ -586,6 +714,17 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
     if args.dry_run {
         lib.check(&filter_for(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp), windivert::LAYER_NETWORK)?;
         lib.check(&inbound_filter(args.quic.is_some(), udp_auto(args).then_some(&args.game_udp)), windivert::LAYER_NETWORK)?;
+        if args.video.is_some() {
+            let ips: Vec<std::net::Ipv4Addr> = (0..crate::ws::MAX_IPS as u32).map(|i| std::net::Ipv4Addr::from(0xADC2_0000 + i)).collect();
+            if let Some(f) = crate::ws::ack_filter(&ips) {
+                lib.check(&f, windivert::LAYER_NETWORK)?;
+            }
+        }
+        lib.check(vtest::FILTER, windivert::LAYER_NETWORK)?;
+        let nets: Vec<crate::qwatch::Net> = (0..crate::qwatch::MAX_NETS as u8).map(|i| crate::qwatch::Net::V4([173, 194, i])).collect();
+        if let Some(f) = crate::qwatch::filter(&nets) {
+            lib.check(&f, windivert::LAYER_NETWORK)?;
+        }
         if args.dns {
             lib.check(crate::dns::FILTER, windivert::LAYER_NETWORK)?;
         }
@@ -593,6 +732,14 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
             lib.check(&forward_filter(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp), windivert::LAYER_NETWORK_FORWARD)?;
             lib.check(crate::watch::REDIRECT_FILTER, windivert::LAYER_NETWORK)?;
             log.line("шлюз: фильтры в порядке");
+        }
+        if args.hotspot {
+            let outside = (1..=16u8).map(|i| std::net::Ipv4Addr::new(192, 168, 1, i)).collect();
+            let inside = vec![(std::net::Ipv4Addr::new(192, 168, 137, 1), 24), (std::net::Ipv4Addr::new(192, 168, 50, 1), 24)];
+            let place = crate::hotspot::Place { inside, outside };
+            lib.check(&crate::hotspot::outer_filter(&place, &public_v4(args)), windivert::LAYER_NETWORK_FORWARD)?;
+            lib.check(&crate::hotspot::watch_filter(&place, args.quic.is_some()), windivert::LAYER_NETWORK_FORWARD)?;
+            log.line("хот-спот: фильтры в порядке");
         }
         log.line("проверка без запуска: шаблон, списки, фильтры и WinDivert.dll в порядке");
         return Ok(None);
@@ -609,6 +756,7 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
             match guarded(args, &lib, cfg.clone(), quic.clone(), l, log, None, config) {
                 End::Done(r) => return r.map(|_| None),
                 End::Reload(a, t) => return Ok(Some((a, t))),
+                End::Retest => {}
                 End::Again => {
                     if !pause(&mut restarts, log) {
                         return Ok(None);
@@ -630,18 +778,21 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
                 Ok(l) => l,
                 Err(e) => {
                     log.line(&format!("списки не прочитаны: {e}"));
+                    crate::ws::close_left(log);
                     std::thread::sleep(Duration::from_secs(5));
                     continue;
                 }
             },
         };
         match guarded(args, &lib, cfg.clone(), quic.clone(), l, log, Some(name), config) {
-            End::Done(Ok(())) => {}
+            End::Done(Ok(())) => crate::ws::close_left(log),
             End::Done(Err(e)) => {
                 log.line(&format!("перехват не включился: {e}"));
+                crate::ws::close_left(log);
                 std::thread::sleep(Duration::from_secs(5));
             }
             End::Reload(a, t) => return Ok(Some((a, t))),
+            End::Retest => {}
             End::Again => {
                 if !pause(&mut restarts, log) {
                     break;
@@ -656,12 +807,16 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
 enum End {
     Done(Result<(), String>),
     Again,
+    Retest,
     Reload(Args, String),
 }
 
 fn pause(restarts: &mut guard::Restarts, log: &Log) -> bool {
     let wait = restarts.next(Instant::now());
     log.line(&format!("сторож: запускаю перехват заново через {} с (перезапуск {})", wait.as_secs(), restarts.total));
+    if wait >= crate::ws::LEFT_WAIT {
+        crate::ws::close_left(log);
+    }
     let until = Instant::now() + wait;
     while Instant::now() < until {
         if sys::stopping() {
@@ -676,12 +831,14 @@ fn pause(restarts: &mut guard::Restarts, log: &Log) -> bool {
 fn guarded(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, lists: Lists, log: &Arc<Log>, follow: Option<&str>, config: Option<&(PathBuf, String)>) -> End {
     let ended = Arc::new(AtomicBool::new(false));
     let pulse = Arc::new(Pulse::default());
+    let (version, test) = vtest::state().current();
+    let args = &vtest::apply(args, test.as_ref());
     guard::take_fault();
     let (tx, rx) = std::sync::mpsc::channel();
     let worker = {
         let (args, lib, log, follow, ended, pulse) = (args.clone(), *lib, log.clone(), follow.map(str::to_string), ended.clone(), pulse.clone());
         std::thread::Builder::new().name("перехват".to_string()).spawn(move || {
-            let _ = tx.send(session(&args, &lib, cfg, quic, lists, &log, follow.as_deref(), ended, pulse));
+            let _ = tx.send(session(&args, &lib, cfg, quic, lists, &log, follow.as_deref(), test.map(|r| (version, r)), ended, pulse));
         })
     };
     if let Err(e) = worker {
@@ -714,6 +871,20 @@ fn guarded(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                 guard::take_fault();
                 return End::Reload(a, t);
             }
+            let late = vtest::state().expire(Instant::now());
+            if late {
+                log.line("проверка видео не закончена вовремя, возвращаю обычные настройки");
+            }
+            if vtest::state().current().0 != version {
+                log.line("проверка видео: открываю перехват заново, служба не останавливается");
+                ended.store(true, Ordering::SeqCst);
+                shut_current();
+                if matches!(rx.recv_timeout(guard::GRACE), Err(std::sync::mpsc::RecvTimeoutError::Timeout)) {
+                    log.line("сторож: прежний поток перехвата не завершился, оставляю его");
+                }
+                guard::take_fault();
+                return End::Retest;
+            }
         }
         let gap = last.elapsed();
         last = Instant::now();
@@ -733,7 +904,7 @@ fn guarded(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
 }
 
 #[allow(clippy::too_many_arguments)]
-fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, lists: Lists, log: &Arc<Log>, follow: Option<&str>, ended: Arc<AtomicBool>, pulse: Arc<Pulse>) -> Result<(), String> {
+fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, lists: Lists, log: &Arc<Log>, follow: Option<&str>, test: Option<(u64, vtest::Run)>, ended: Arc<AtomicBool>, pulse: Arc<Pulse>) -> Result<(), String> {
     let track_apps = !lists.apps.is_empty() || args.verbose || args.live.is_some();
     let main_filter = filter_for(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp);
     {
@@ -802,7 +973,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         })
     });
     let gateway = if args.forward {
-        match crate::gateway::start(args, lib, cfg.clone(), quic.clone(), log) {
+        match crate::gateway::start(args, lib, cfg.clone(), quic.clone(), &ended, log) {
             Ok(g) => {
                 if let Ok(mut v) = CURRENT.lock() {
                     v.extend(g.shutters());
@@ -820,18 +991,52 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     } else {
         None
     };
+    let hotspot = args.hotspot.then(|| crate::hotspot::start(args, lib, cfg.clone(), quic.clone(), &ended, log));
+    let mut sides: Vec<Arc<dyn Side>> = Vec::new();
+    if let Some(g) = &gateway {
+        sides.push(g.clone());
+    }
+    if let Some(s) = &hotspot {
+        sides.push(s.clone());
+    }
     let mode = Mode::parse(&args.experiment).unwrap_or(Mode::Fixed(crate::desync::GENERAL));
     let mut eng = Engine::new(cfg, lists, Box::new(sys::random)).with_clock(sys::clock).with_mode(mode);
     eng.dns_alt = args.dns;
     if let Some(q) = quic {
         eng = eng.with_quic(q);
     }
-    eng.autolist = args.autolist.is_some();
+    let servers = vtest::servers();
+    let tries = Arc::new(crate::vtries::Tries::default());
+    if let Some((_, run)) = &test {
+        eng.tries = Some(tries.clone());
+        eng.servers = Some(servers.clone());
+        eng.no_video_quic = run.mode != vtest::Mode::Now;
+    }
+    let qwatch = (guard::TEST && test.is_none() && args.quic.is_some() && args.memory.is_some()).then(crate::qwatch::shared);
+    eng.qwatch = qwatch.clone();
+    let memory_out = args.memory.clone().filter(|_| test.is_none());
+    eng.autolist = args.autolist.is_some() && test.is_none();
     eng.verbose = args.verbose;
     eng.track = args.live.is_some();
     let warp = args.warp.map(|port| crate::warp::Shared::new(port, args.warp_force.clone()));
     if let Some(w) = &warp {
         eng = eng.with_warp(w.clone());
+    }
+    let ws = args.video.as_deref().and_then(crate::ws::Shared::new);
+    let video_file = args.memory.as_deref().filter(|_| ws.is_some()).map(|p| p.with_file_name(crate::ws::FILE));
+    if let Some(w) = &ws {
+        eng = eng.with_ws(w.clone());
+        let n = video_file.as_deref().map(|p| w.load(&std::fs::read_to_string(p).unwrap_or_default())).unwrap_or_default();
+        if n > 0 {
+            log.line(&format!("видео YouTube: адресов серверов с прошлых запусков {n}"));
+        }
+        if let Some(l) = w.auto_line() {
+            log.line(&l);
+        }
+    }
+    if let Some(p) = args.memory.as_deref().filter(|_| test.is_some()) {
+        let text = std::fs::read_to_string(p.with_file_name(crate::ws::FILE)).unwrap_or_default();
+        text.lines().filter_map(|l| l.split('\t').next()?.parse().ok()).for_each(|ip| servers.add(ip));
     }
     if let Some(p) = args.memory.as_deref() {
         let n = eng.load_memory(&std::fs::read_to_string(p).unwrap_or_default());
@@ -844,31 +1049,99 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         eng = eng.with_apps(Box::new(move |c, now| tcp_map.lock().ok()?.as_mut()?.owner(c, now)));
         eng = eng.with_udp_apps(Box::new(move |port, now| udp_map.lock().ok()?.as_mut()?.udp_owner(port, now)));
     }
+    let mut on_warp = false;
+    if let Some(net) = crate::tunnel::network() {
+        watch_network(&net, &mut on_warp, log);
+        for s in &sides {
+            s.set_network(net.clone());
+        }
+        if let Some(w) = &qwatch {
+            w.set_network(&net);
+        }
+        eng.set_network(net);
+    }
     let engine: Arc<Mutex<Engine<Address>>> = Arc::new(Mutex::new(eng));
     if let Some(w) = &warp {
         if let Err(e) = crate::warp::start(*lib, args.priority.saturating_add(10), w.clone(), engine.clone(), ended.clone(), log.clone()) {
             log.line(&e);
         }
     }
+    let ws_thread = ws.clone().map(|w| crate::ws::start(*lib, args.priority, w, ended.clone(), log.clone()));
+    let qwatch_thread = qwatch.clone().map(|w| crate::qwatch::start(*lib, args.priority, w, ended.clone(), log.clone()));
     let _dns = args.dns.then(|| {
         let e = engine.clone();
         let wanted: Arc<dyn Fn(&str) -> bool + Send + Sync> = Arc::new(move |h: &str| e.lock().is_ok_and(|e| e.wants_dns(h)));
         let e = engine.clone();
         let avoid: Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync> = Arc::new(move |h: &str| e.lock().map(|e| e.avoid(h, Instant::now())).unwrap_or_default());
-        crate::dns::start(*lib, args.priority.saturating_add(5), wanted, avoid, ended.clone(), log.clone()).map_err(|e| log.line(&e)).ok()
+        let e = engine.clone();
+        let told: crate::dns::Told = Arc::new(move |h: &str, what: &'static str| {
+            if let Ok(mut e) = e.lock() {
+                e.trace_dns(h, what);
+            }
+        });
+        let seen: Option<crate::dns::Seen> = (ws.is_some() || test.is_some() || qwatch.is_some()).then(|| {
+            let (e, w, watch) = (engine.clone(), ws.clone(), qwatch.clone());
+            let found = test.is_some().then(|| servers.clone());
+            let seen: crate::dns::Seen = Arc::new(move |h: &str, ips: &[IpAddr]| {
+                if let Some(q) = &watch {
+                    ips.iter().for_each(|ip| q.learn(h, *ip, q.now()));
+                }
+                if !crate::ws::is_server(h) {
+                    return;
+                }
+                if let Some(s) = &found {
+                    ips.iter().for_each(|ip| s.add(*ip));
+                }
+                let Some(w) = &w else { return };
+                if !ips.is_empty() && e.lock().is_ok_and(|e| e.wants_dns(h)) {
+                    let now = Instant::now();
+                    ips.iter().for_each(|ip| w.learn(ip, now));
+                    w.wait_armed(ips, crate::ws::ARM_WAIT);
+                }
+            });
+            seen
+        });
+        crate::dns::start(*lib, args.priority.saturating_add(5), wanted, avoid, told, seen, ended.clone(), log.clone()).map_err(|e| log.line(&e)).ok()
     });
     let _bg = crate::bgcheck::spawn(engine.clone(), ended.clone());
     let inbound_thread = inbound.clone().map(|i| {
-        let engine = engine.clone();
+        let (engine, hotspot, qwatch) = (engine.clone(), hotspot.clone(), qwatch.clone());
         std::thread::spawn(move || {
             let mut buf = vec![0u8; windivert::MAX_PACKET];
-            while let Some((len, _)) = i.recv(&mut buf) {
+            while let Some((len, addr)) = i.recv(&mut buf) {
+                if let Some(w) = &qwatch {
+                    w.heard(addr.timestamp);
+                }
                 if let Ok(mut e) = engine.lock() {
                     e.observe(&buf[..len], Instant::now());
+                }
+                if let Some(s) = &hotspot {
+                    s.observe(&buf[..len]);
                 }
             }
         })
     });
+    if let Some(w) = &ws {
+        w.wait_all(Duration::from_secs(1));
+    }
+    let counter = test.as_ref().and_then(|_| match lib.open(vtest::FILTER, windivert::LAYER_NETWORK, args.priority, windivert::FLAG_SNIFF | windivert::FLAG_RECV_ONLY) {
+        Ok(c) => {
+            let c = Arc::new(c);
+            if let Ok(mut v) = CURRENT.lock() {
+                v.push(c.shutter());
+            }
+            let counter = Arc::new(vtest::Counter::new(Instant::now()));
+            let thread = vtest::count(c, tries.clone(), counter.clone(), ws.clone());
+            Some((counter, thread))
+        }
+        Err(e) => {
+            log.line(&format!("проверка видео: данные не считаются: {e}"));
+            None
+        }
+    });
+    if test.as_ref().is_some_and(|(_, r)| r.mode != vtest::Mode::Now) {
+        vtest::block_quic(*lib, args.priority.saturating_sub(10), servers.clone(), ended.clone(), log.clone());
+    }
     let h = {
         let _lock = sys::GlobalLock::take(WINWS_MUTEX);
         match lib.open(&main_filter, windivert::LAYER_NETWORK, args.priority, 0) {
@@ -887,12 +1160,22 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         shut_current();
     }
     log.line(&format!("перехват включён, приоритет {}", args.priority));
+    let starts = test.as_ref().map(|(v, _)| vtest::state().started(*v)).unwrap_or_default();
+    if !ended.load(Ordering::SeqCst) {
+        crate::ws::close_left(log);
+        if test.is_some() {
+            let n = vtest::close_tcp(&servers);
+            log.line(&format!("проверка видео: закрыто прежних TCP-соединений с видеосерверами {n}"));
+        }
+    }
     let meter = Arc::new(Mutex::new(crate::meter::Meter::default()));
     let clock = crate::meter::Clock::new();
     let ticker = {
         let meter = meter.clone();
-        let gw = gateway.clone();
+        let (sides, has_gateway, spot) = (sides.clone(), gateway.is_some(), hotspot.clone());
         let warp_live = warp.clone();
+        let (ws, qwatch) = (ws.clone(), qwatch.clone());
+        let video_file = video_file.clone();
         let (h, engine, log, procmap, ended, live, memory, live_every, autolist) = (
             h.clone(),
             engine.clone(),
@@ -900,13 +1183,14 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
             procmap.clone(),
             ended.clone(),
             args.live.clone(),
-            args.memory.clone(),
+            memory_out.clone(),
             Duration::from_millis(args.live_ms),
             args.autolist.clone(),
         );
         let dns_on = args.dns;
         let pulse = pulse.clone();
-        let test_dir = args.log.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).filter(|_| guard::TEST);
+        let (test, servers, tries, counter) = (test.clone(), servers.clone(), tries.clone(), counter.as_ref().map(|c| c.0.clone()));
+        let test_dir = args.log.as_ref().and_then(|p| p.parent()).map(Path::to_path_buf).filter(|_| guard::LOCAL);
         let mut probed = Instant::now();
         std::thread::spawn(move || {
             let mut act = crate::activity::Activity::new(Instant::now());
@@ -916,6 +1200,14 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
             let mut cleaned = Instant::now();
             let mut flushed = Instant::now() - Duration::from_secs(60);
             let mut stored = String::new();
+            let mut video_stored = String::new();
+            let mut video_saved = Instant::now();
+            let problem_dir = live.as_deref().and_then(Path::parent).map(Path::to_path_buf);
+            let mut asked = Instant::now();
+            let mut traced = Instant::now();
+            let mut looked = Instant::now();
+            let mut network = None;
+            let mut tested = Instant::now();
             while !ended.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(100));
                 pulse.beat();
@@ -939,8 +1231,30 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                         None => {}
                     }
                 }
-                let (out, notes, added, flush) =
-                    engine.lock().map(|mut e| (e.expire(Instant::now()), std::mem::take(&mut e.notes), e.take_auto_new(), e.take_flush())).unwrap_or_default();
+                if looked.elapsed() >= Duration::from_secs(2) {
+                    looked = Instant::now();
+                    if has_gateway {
+                        crate::hotspot::look();
+                    }
+                    let net = crate::tunnel::network();
+                    if let Some(n) = net.clone().filter(|_| net != network) {
+                        watch_network(&n, &mut on_warp, &log);
+                        for s in &sides {
+                            s.set_network(n.clone());
+                        }
+                        if let Some(w) = &qwatch {
+                            w.set_network(&n);
+                        }
+                        if let Ok(mut e) = engine.lock() {
+                            e.set_network(n);
+                        }
+                        network = net;
+                    }
+                }
+                let (out, rejects, notes, added, flush) = engine
+                    .lock()
+                    .map(|mut e| (e.expire(Instant::now()), e.take_rejects(), std::mem::take(&mut e.notes), e.take_auto_new(), e.take_flush()))
+                    .unwrap_or_default();
                 if flush && dns_on && flushed.elapsed() >= Duration::from_secs(30) {
                     flushed = Instant::now();
                     crate::dns::flush_cache();
@@ -950,17 +1264,26 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                     log.line(&format!("в автосписок добавлены: {}", added.join(", ")));
                 }
                 deliver(&h, &log, out);
+                for (rst, a) in rejects {
+                    if !h.send_built(&rst, &crate::warp::inbound(&a)) {
+                        log.line("не удалось сбросить соединение с видеосервером");
+                    }
+                }
                 for n in notes {
                     log.line(&n);
                 }
-                if let Some(g) = &gw {
-                    g.tick(&log);
+                for s in &sides {
+                    s.tick(&log);
+                }
+                if let Some(w) = &qwatch {
+                    w.tick(w.now());
+                    w.take_notes().iter().for_each(|n| log.line(n));
                 }
                 if let Some(p) = live.as_deref().filter(|_| written.elapsed() >= live_every) {
                     written = Instant::now();
-                    let extra = gw.as_ref().map(|g| g.recent());
-                    let side = gw.as_ref().map(|g| g.totals()).unwrap_or_default();
-                    let mut redeemed = gw.as_ref().map(|g| g.take_redeemed()).unwrap_or_default();
+                    let extra: Vec<_> = sides.iter().map(|s| s.recent()).collect();
+                    let side = sides.iter().map(|s| s.totals()).fold((0, 0, 0), |a, b| (a.0 + b.0, a.1 + b.1, a.2 + b.2));
+                    let mut redeemed: Vec<Instant> = sides.iter().flat_map(|s| s.take_redeemed()).collect();
                     let now = Instant::now();
                     let load = (sys::cpu_time(), sys::memory());
                     let snap = engine.lock().ok().map(|mut e| {
@@ -975,17 +1298,61 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                             act.redeem(at);
                         }
                         act.load(load.0, load.1, now);
-                        let json = live_json(&stats, flows, &crate::gateway::merge(&recent, extra), true, mode, gw.is_some());
+                        let json = live_json(&stats, flows, &crate::gateway::merge(&recent, extra), true, mode, has_gateway);
                         let warp_json = warp_live.as_ref().map(|w| w.json(now)).unwrap_or_default();
-                        write_live(p, &crate::activity::with_extra(&json, &(act.json() + &warp_json)));
+                        write_live(p, &crate::activity::with_extra(&json, &(act.json() + &warp_json + &spot.as_ref().map(|s| s.json()).unwrap_or_default() + &qwatch.as_ref().map(|w| w.json()).unwrap_or_default())));
                     }
                 }
-                if let Some(p) = memory.as_deref().filter(|_| saved.elapsed() >= Duration::from_secs(30)) {
+                let mut keep = false;
+                if let Some(dir) = problem_dir.as_deref() {
+                    if asked.elapsed() >= Duration::from_millis(500) {
+                        asked = Instant::now();
+                        if let Some(order) = crate::problem::take(dir) {
+                            keep = obey(order, dir, &engine, &log, dns_on);
+                            traced = Instant::now() - Duration::from_secs(1);
+                        }
+                    }
+                    if tested.elapsed() >= Duration::from_secs(1) {
+                        tested = Instant::now();
+                        let file = dir.join(vtest::RESULT_FILE);
+                        if let (Some((_, run)), Some(c)) = (&test, &counter) {
+                            let techs = engine.lock().map(|e| vtest::techs(e.recent.iter())).unwrap_or_default();
+                            let (now, list) = (Instant::now(), servers.list());
+                            let nets = tries.view(&list, &c.by_server(), now);
+                            write_live(&file, &vtest::json(run, starts, c.secs(now), &c.view(&list), &techs, servers.set(), &nets));
+                        } else if test.is_none() {
+                            if let Some(token) = vtest::take_off() {
+                                write_live(&file, &vtest::off_json(&token, true));
+                            }
+                        }
+                    }
+                    if traced.elapsed() >= Duration::from_secs(1) {
+                        traced = Instant::now();
+                        let view = engine.lock().ok().and_then(|mut e| e.trace_view(Instant::now()));
+                        if let Some(v) = view {
+                            write_live(&dir.join(crate::problem::RESULT_FILE), &crate::problem::view_json(&v));
+                            if v.done {
+                                log.line("запись проблемы закончена");
+                            }
+                        }
+                    }
+                }
+                if let Some(p) = memory.as_deref().filter(|_| keep || saved.elapsed() >= Duration::from_secs(30)) {
                     saved = Instant::now();
                     let text = engine.lock().map(|e| e.memory_text()).unwrap_or_default();
                     if !text.is_empty() && text != stored {
                         write_live(p, &text);
                         stored = text;
+                    }
+                }
+                if video_saved.elapsed() >= Duration::from_secs(30) {
+                    video_saved = Instant::now();
+                    if let (Some(w), Some(p)) = (&ws, video_file.as_deref()) {
+                        let text = w.text();
+                        if !text.is_empty() && text != video_stored {
+                            write_live(p, &text);
+                            video_stored = text;
+                        }
                     }
                 }
                 if cleaned.elapsed() >= Duration::from_secs(60) {
@@ -1006,8 +1373,14 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                     for l in meter.lock().map(|mut m| m.take_lines()).unwrap_or_default() {
                         log.line(&l);
                     }
-                    if let Some(g) = &gw {
-                        log.line(&g.stats_line());
+                    for l in ws.as_ref().map(|w| w.take_lines()).unwrap_or_default() {
+                        log.line(&l);
+                    }
+                    if let Some(l) = qwatch.as_ref().and_then(|w| w.take_line()) {
+                        log.line(&l);
+                    }
+                    for s in &sides {
+                        log.line(&s.stats_line());
                     }
                 }
             }
@@ -1019,7 +1392,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         let got = Instant::now();
         let wait = clock.since_us(addr.timestamp);
         pulse.enter();
-        if guard::TEST && guard::take_stuck() {
+        if guard::LOCAL && guard::take_stuck() {
             log.line("проверка сторожа: главный цикл завис");
             loop {
                 std::thread::sleep(Duration::from_secs(1));
@@ -1070,7 +1443,34 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     }
     ended.store(true, Ordering::SeqCst);
     shut_current();
+    if let Some(t) = ws_thread {
+        let _ = t.join();
+    }
+    if let (Some(w), Some(p)) = (&ws, video_file.as_deref()) {
+        let text = w.text();
+        if !text.is_empty() {
+            write_live(p, &text);
+        }
+        for l in w.take_lines() {
+            log.line(&l);
+        }
+    }
     let _ = ticker.join();
+    if let Some(t) = qwatch_thread {
+        let _ = t.join();
+    }
+    if let Some(w) = &qwatch {
+        w.tick(w.now());
+        for l in w.take_notes().into_iter().chain(w.take_line()) {
+            log.line(&l);
+        }
+    }
+    if let (Some((c, t)), Some((_, run))) = (counter, &test) {
+        let _ = t.join();
+        let (now, list) = (Instant::now(), servers.list());
+        log.line(&vtest::line(run, c.secs(now), &c.view(&list)));
+        log.line(&vtest::nets_line(run, &tries.view(&list, &c.by_server(), now)));
+    }
     if let Some(t) = socket_thread {
         let _ = t.join();
     }
@@ -1082,10 +1482,10 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     }
     let rest = engine.lock().map(|mut e| e.drain()).unwrap_or_default();
     deliver(&h, log, rest);
-    if let Some(g) = &gateway {
-        g.finish(log);
+    for s in &sides {
+        s.finish(log);
     }
-    let extra = gateway.as_ref().map(|g| g.recent());
+    let extra: Vec<_> = sides.iter().map(|s| s.recent()).collect();
     let notes = engine.lock().map(|mut e| std::mem::take(&mut e.notes)).unwrap_or_default();
     for n in notes {
         log.line(&n);
@@ -1103,9 +1503,10 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
             log.line(&l);
         }
         if let Some(p) = args.live.as_deref() {
-            write_live(p, &live_json(&e.stats, e.flows(), &crate::gateway::merge(&e.recent, extra), false, e.mode().name(), gateway.is_some()));
+            let json = live_json(&e.stats, e.flows(), &crate::gateway::merge(&e.recent, extra), false, e.mode().name(), gateway.is_some());
+            write_live(p, &crate::activity::with_extra(&json, &qwatch.as_ref().map(|w| w.json()).unwrap_or_default()));
         }
-        if let Some(p) = args.memory.as_deref() {
+        if let Some(p) = memory_out.as_deref() {
             let text = e.memory_text();
             if !text.is_empty() {
                 write_live(p, &text);
@@ -1132,8 +1533,11 @@ mod tests {
         let a = parse_args(s(&["--bin", "C:\\hz\\bin", "--lists=C:\\hz\\exp-list", "--dry-run"])).unwrap();
         assert_eq!(
             a,
-            Args { bin: "C:\\hz\\bin".into(), lists: "C:\\hz\\exp-list".into(), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, warp: None, warp_force: vec![], dns: false }
+            Args { bin: "C:\\hz\\bin".into(), lists: "C:\\hz\\exp-list".into(), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None }
         );
+        assert_eq!(parse_args(s(&["--bin", "b", "--lists", "l", "--video", "WS2"])).unwrap().video.as_deref(), Some("ws2"));
+        assert!(parse_args(s(&["--bin", "b", "--lists", "l", "--video", "general"])).is_err());
+        assert_eq!(parse_args(s(&["--bin", "b", "--lists", "l", "--video", "Auto"])).unwrap().video.as_deref(), Some("auto"));
         let b = parse_args(s(&["--bin", "b", "--lists", "l", "--app-all", "discord,chrome.exe", "--app-skip=steam", "--app-all", "curl", "--verbose"])).unwrap();
         assert_eq!((b.app_all, b.app_skip, b.verbose), (vec!["discord,chrome.exe".to_string(), "curl".to_string()], vec!["steam".to_string()], true));
         let c = parse_args(s(&["--bin", "b", "--lists", "l", "--service", "--follow", "zapret", "--live", "x.json"])).unwrap();
@@ -1254,9 +1658,9 @@ mod tests {
     #[test]
     fn dry_run_checks_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let base = Args { bin: root.join("bin"), lists: root.join("exp-list"), priority: -100, log: None, dry_run: true, app_all: vec!["curl".into()], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, warp: None, warp_force: vec![], dns: false };
+        let base = Args { bin: root.join("bin"), lists: root.join("exp-list"), priority: -100, log: None, dry_run: true, app_all: vec!["curl".into()], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
         assert_eq!(run(base), Ok(()));
-        let a = Args { bin: root.join("bin"), lists: root.join("нет-такой-папки"), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, warp: None, warp_force: vec![], dns: false };
+        let a = Args { bin: root.join("bin"), lists: root.join("нет-такой-папки"), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
         assert!(run(a).unwrap_err().contains("list-general.txt"));
         let games = Args {
             bin: root.join("bin"),
@@ -1280,9 +1684,11 @@ mod tests {
             memory: None,
             forward_watch: false,
             forward: true,
+            hotspot: true,
             warp: Some(40000),
             warp_force: vec![],
             dns: false,
+            video: Some("ws2".into()),
         };
         assert!(udp_auto(&games));
         assert_eq!(run(games), Ok(()));

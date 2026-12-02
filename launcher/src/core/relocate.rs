@@ -135,8 +135,34 @@ pub fn run(paths: &Paths, target: PathBuf) -> anyhow::Result<(PathBuf, PathBuf)>
     Ok((target, new_exe))
 }
 
+pub fn removable(root: &Path, exe: &Path) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = ours(root, None).into_iter().filter(|p| p.is_dir() || !same(p, exe)).collect();
+    let notices = root.join("THIRD-PARTY-NOTICES.txt");
+    if notices.is_file() && mentions_zapret(&notices) {
+        out.push(notices);
+        let license = root.join("LICENSE");
+        if fs::read_to_string(&license).is_ok_and(|t| t.contains("GNU GENERAL PUBLIC LICENSE")) {
+            out.push(license);
+        }
+    }
+    if let Ok(rd) = fs::read_dir(root) {
+        out.extend(rd.flatten().map(|e| e.path()).filter(|p| {
+            let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+            name.starts_with("holyzapret launcher.exe.") && name.ends_with(".old") && p.is_file()
+        }));
+    }
+    out
+}
+
+pub fn has_others(root: &Path, exe: &Path) -> bool {
+    let known = removable(root, exe);
+    fs::read_dir(root).map(|rd| rd.flatten().map(|e| e.path()).any(|p| !known.contains(&p) && !same(&p, exe))).unwrap_or(true)
+}
+
 pub(crate) fn recycle(p: &Path) -> bool {
-    use windows_sys::Win32::UI::Shell::{FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW, SHFileOperationW};
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+    };
     use std::os::windows::ffi::OsStrExt;
     let mut from: Vec<u16> = p.as_os_str().encode_wide().collect();
     from.extend([0, 0]);
@@ -144,7 +170,7 @@ pub(crate) fn recycle(p: &Path) -> bool {
         let mut op: SHFILEOPSTRUCTW = std::mem::zeroed();
         op.wFunc = FO_DELETE;
         op.pFrom = from.as_ptr();
-        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI) as u16;
+        op.fFlags = (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI | FOF_WANTNUKEWARNING) as u16;
         SHFileOperationW(&mut op) == 0 && op.fAnyOperationsAborted == 0
     }
 }
@@ -188,6 +214,35 @@ pub fn remove_old(old: &Path, current: &Path) -> anyhow::Result<(usize, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removal_takes_our_files_but_not_the_launcher_or_foreign_files() {
+        let root = std::env::temp_dir().join(format!("hz-removable-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("bin")).unwrap();
+        let exe = root.join("HolyZapret Launcher.exe");
+        for (f, text) in [
+            ("bin/RayOfLight.exe", "x"),
+            ("HolyZapret Launcher.exe", "x"),
+            ("HolyZapret Launcher.exe.old", "x"),
+            ("README.md", "HolyZapret"),
+            ("THIRD-PARTY-NOTICES.txt", "HolyZapret"),
+            ("LICENSE", "GNU GENERAL PUBLIC LICENSE"),
+        ] {
+            fs::write(root.join(f), text).unwrap();
+        }
+        let mut names: Vec<String> = removable(&root, &exe).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        names.sort();
+        assert_eq!(names, ["HolyZapret Launcher.exe.old", "LICENSE", "README.md", "THIRD-PARTY-NOTICES.txt", "bin"]);
+        assert!(!has_others(&root, &exe));
+        fs::create_dir_all(root.join("utils")).unwrap();
+        fs::write(root.join("utils/notes.txt"), "x").unwrap();
+        assert!(has_others(&root, &exe));
+        assert_eq!(removable(&root, &exe).len(), 5);
+        fs::write(root.join("THIRD-PARTY-NOTICES.txt"), "другая программа").unwrap();
+        assert_eq!(removable(&root, &exe).len(), 3);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[test]
     fn moves_only_holyzapret_files() {

@@ -62,7 +62,52 @@ pub fn is_public(ip: &IpAddr) -> bool {
     }
 }
 
+static ACTIVE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Active;
+
+impl Active {
+    fn begin() -> Active {
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        Active
+    }
+}
+
+impl Drop for Active {
+    fn drop(&mut self) {
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub fn active() -> bool {
+    ACTIVE.load(Ordering::SeqCst) > 0
+}
+
+pub fn unload(wait: std::time::Duration) -> bool {
+    use windows_sys::Win32::Foundation::FreeLibrary;
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    let until = std::time::Instant::now() + wait;
+    while active() {
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let name: Vec<u16> = "WinDivert.dll\0".encode_utf16().collect();
+    for _ in 0..64 {
+        unsafe {
+            let h = GetModuleHandleW(name.as_ptr());
+            if h.is_null() {
+                return true;
+            }
+            FreeLibrary(h);
+        }
+    }
+    false
+}
+
 pub fn watch(bin: &Path, stop: Arc<AtomicBool>, mut sink: impl FnMut(Seen)) -> anyhow::Result<()> {
+    let _active = Active::begin();
     let lib = windivert::Lib::load(bin).map_err(anyhow::Error::msg)?;
     let h = lib.open("true", windivert::LAYER_FLOW, 0, windivert::FLAG_SNIFF | windivert::FLAG_RECV_ONLY).map_err(anyhow::Error::msg)?;
     let shutter = h.shutter();
@@ -200,6 +245,23 @@ pub fn addresses(judged: &[Judged], pick: impl Fn(&Judged) -> bool) -> Vec<Strin
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windivert_library_is_seen_and_unloaded() {
+        let me = std::process::id();
+        let bin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin");
+        assert!(!crate::core::procs::has_windivert(me));
+        for _ in 0..2 {
+            windivert::Lib::load(&bin).unwrap();
+        }
+        assert!(crate::core::procs::has_windivert(me));
+        let running = Active::begin();
+        assert!(active() && !unload(std::time::Duration::from_millis(50)));
+        assert!(crate::core::procs::has_windivert(me));
+        drop(running);
+        assert!(unload(std::time::Duration::from_millis(50)));
+        assert!(!crate::core::procs::has_windivert(me));
+    }
 
     #[test]
     fn decodes_windivert_flow() {

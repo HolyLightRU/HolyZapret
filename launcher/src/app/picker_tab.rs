@@ -1,4 +1,5 @@
 use super::{App, Msg, Tab, notify};
+use crate::core::control::Control;
 use crate::core::picker::{self, Event, Outcome, Target};
 use crate::core::service::ServiceState;
 use crate::log::Lvl;
@@ -32,6 +33,8 @@ pub struct PickerState {
     skip_lists: bool,
     default_targets: Vec<Target>,
     pub(super) full_report: bool,
+    extra: usize,
+    control: Option<Control>,
 }
 
 impl PickerState {
@@ -80,14 +83,14 @@ impl PickerState {
     }
 
     pub fn progress(&self) -> (f32, String) {
-        let steps = self.strategies + 1;
+        let steps = self.strategies + 1 + self.extra;
         let checks = self.checks.max(1);
         let frac = ((self.phase * checks + self.done) as f32 / (steps * checks) as f32).clamp(0.0, 1.0);
         (frac, format!("Шаг {} из {steps}: {}", self.phase + 1, self.phase_name))
     }
 
     pub fn best_pick(&self) -> Option<(Option<std::path::PathBuf>, String)> {
-        if self.running {
+        if self.running || self.spoiled() {
             return None;
         }
         self.best().map(|i| (self.results[i].path.clone(), self.results[i].name.clone()))
@@ -95,7 +98,8 @@ impl PickerState {
 
     pub fn on_event(&mut self, e: Event) -> Option<(Lvl, String)> {
         match e {
-            Event::Started { strategies, checks } => {
+            Event::Started { strategies, checks, extra } => {
+                self.extra = extra;
                 self.strategies = strategies;
                 self.checks = checks;
                 None
@@ -112,6 +116,10 @@ impl PickerState {
             }
             Event::Done(o) => {
                 self.results.push(o);
+                None
+            }
+            Event::Control(c) => {
+                self.control = Some(c);
                 None
             }
             Event::Finished { cancelled, restore } => {
@@ -178,7 +186,22 @@ impl PickerState {
     }
 
     fn mask(&self) -> Vec<bool> {
-        picker::either(&self.noisy(), &self.unreachable())
+        picker::mask(&self.targets, &self.results, self.control.as_ref())
+    }
+
+    fn base_checks(&self) -> Option<&[picker::Check]> {
+        self.results.iter().find(|o| o.path.is_none()).map(|o| o.checks.as_slice())
+    }
+
+    pub fn spoiled(&self) -> bool {
+        self.control.as_ref().zip(self.base_checks()).is_some_and(|(c, b)| c.spoiled(b))
+    }
+
+    fn drifted(&self) -> (Vec<String>, Vec<String>) {
+        match self.control.as_ref().zip(self.base_checks()) {
+            Some((c, b)) => (c.opened(&self.targets, b), c.closed(&self.targets, b)),
+            None => Default::default(),
+        }
     }
 
     fn key(&self, o: &Outcome, noisy: &[bool]) -> (bool, std::cmp::Reverse<usize>, std::cmp::Reverse<usize>, usize) {
@@ -192,7 +215,7 @@ impl PickerState {
         let mut domains: Vec<String> = Vec::new();
         for (i, t) in self.targets.iter().enumerate() {
             let (Some(b), Some(c)) = (base.checks.get(i), best.checks.get(i)) else { continue };
-            if b.ok && !c.ok && !c.skipped {
+            if b.ok && !c.ok && !c.skipped && !c.unproven() {
                 let d = crate::core::discover::base_domain(&picker::host_of(&t.url));
                 if !domains.contains(&d) {
                     domains.push(d);
@@ -219,7 +242,7 @@ impl PickerState {
     }
 
     fn auto_choice(&self, current: Option<&std::path::Path>) -> picker::Choice {
-        picker::choose(&self.targets, &self.results, current)
+        picker::choose(&self.targets, &self.results, current, self.control.as_ref())
     }
 
     fn constructor(&self, base: &std::path::Path, donor_ok: impl Fn(&std::path::Path) -> bool) -> Option<Vec<(usize, Vec<String>)>> {
@@ -274,7 +297,7 @@ impl App {
         self.picker.report_form = Some((isp, city, String::new()));
     }
 
-    pub(super) fn picker_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    pub(super) fn picker_card(&mut self, ui: &mut egui::Ui) {
         if let Some(p) = &self.paths {
             if self.picker.default_targets.is_empty() {
                 self.picker.default_targets = picker::load_targets(p);
@@ -301,16 +324,24 @@ impl App {
                             }
                         }
                     } else if crate::core::TEST_BUILD {
-                        let free = !self.busy && self.paths.is_some();
+                        let free = !self.busy && !self.video_busy() && self.paths.is_some();
                         ui.add_enabled_ui(free, |ui| {
                             ui.menu_button(RichText::new("···").size(14.0), |ui| {
                                 if ui
                                     .button("Полный подбор и отчёт")
-                                    .on_hover_text("Все приёмы на всех сайтах, а в конце отчёт для разработчика сам сохранится на рабочий стол. Можно нажать и отойти от компьютера")
+                                    .on_hover_text("Сначала короткая проверка видео YouTube, в ней нужно отвечать (её можно пропустить). Потом все приёмы на всех сайтах: во время подбора можно отойти, отчёт сам сохранится на рабочий стол")
                                     .clicked()
                                 {
                                     ui.close();
-                                    self.start_full_report(ctx);
+                                    self.video_open(true);
+                                }
+                                if ui
+                                    .button("Проверить видео YouTube")
+                                    .on_hover_text("Сравнит 4 режима на видео в вашем браузере. Займёт 3–4 минуты, после каждого режима нужно нажать ответ")
+                                    .clicked()
+                                {
+                                    ui.close();
+                                    self.video_open(false);
                                 }
                             });
                         });
@@ -339,7 +370,7 @@ impl App {
         if self.picker.scope == 1 && checks == 0 {
             return "впишите сайты, которые не открываются".into();
         }
-        let minutes = ((n + 1) * SECONDS_PER_STRATEGY).div_ceil(60);
+        let minutes = ((n + 2) * SECONDS_PER_STRATEGY).div_ceil(60);
         format!("{n} {} · {checks} {} · ≈ {minutes} мин", plural(n, ["приём", "приёма", "приёмов"]), plural(checks, ["проверка", "проверки", "проверок"]))
     }
 
@@ -407,7 +438,7 @@ impl App {
 
     fn picker_progress(&mut self, ui: &mut egui::Ui) {
         let st = &self.picker;
-        let steps = st.strategies + 1;
+        let steps = st.strategies + 1 + st.extra;
         let checks = st.checks.max(1);
         let frac = ((st.phase * checks + st.done) as f32 / (steps * checks) as f32).clamp(0.0, 1.0);
         ui.add_space(2.0);
@@ -434,6 +465,7 @@ impl App {
         let base_idx = self.picker.results.iter().position(|o| o.path.is_none());
         let baseline = base_idx.map(|i| self.picker.results[i].clone());
         let best = self.picker.best();
+        let spoiled = self.picker.spoiled();
         let mask = self.picker.mask();
         let mut install = None;
         let mut remove = false;
@@ -481,6 +513,23 @@ impl App {
                                 .color(YELLOW),
                             );
                         });
+                }
+            }
+            let (opened, closed) = self.picker.drifted();
+            if self.picker.spoiled() && !self.picker.running {
+                theme::soft_note(
+                    ui,
+                    YELLOW,
+                    &format!("Сеть менялась во время подбора: без обхода перестали проходить {} {}. Результатам лучше не доверять, повторите подбор позже", closed.len(), plural(closed.len(), ["проверка", "проверки", "проверок"])),
+                    None,
+                );
+            }
+            for (title, names) in [
+                ("К концу подбора открылись без обхода, в счёт не идут", &opened),
+                ("Открывались без обхода, а к концу подбора перестали, в счёт не идут", &closed),
+            ] {
+                if !names.is_empty() && !self.picker.running {
+                    ui.label(RichText::new(format!("{title}: {}", names.join(", "))).weak().size(12.5));
                 }
             }
             let noisy = self.picker.noisy_names();
@@ -569,14 +618,14 @@ impl App {
                 ui.spacing_mut().item_spacing.y = 6.0;
                 if let (Some(b), Some(bi)) = (&baseline, base_idx) {
                     let sel = self.picker.chosen == Some(bi) || (self.picker.chosen.is_none() && best == Some(bi));
-                    if result_row(ui, None, b, &targets, &cats, &mask, sel, best == Some(bi)).clicked() {
+                    if result_row(ui, None, b, &targets, &cats, &mask, sel, !spoiled && best == Some(bi)).clicked() {
                         self.picker.chosen = Some(bi);
                     }
                 }
                 for (rank, &i) in ranked.iter().enumerate() {
                     let o = &self.picker.results[i];
                     let sel = self.picker.chosen == Some(i) || (self.picker.chosen.is_none() && Some(i) == best);
-                    if result_row(ui, Some(rank + 1), o, &targets, &cats, &mask, sel, Some(i) == best).clicked() {
+                    if result_row(ui, Some(rank + 1), o, &targets, &cats, &mask, sel, !spoiled && Some(i) == best).clicked() {
                         self.picker.chosen = Some(i);
                     }
                 }
@@ -585,7 +634,9 @@ impl App {
             let pick_is_base = pick.is_some() && pick == base_idx;
             let installed = self.status.as_ref().is_some_and(|s| s.service != ServiceState::NotInstalled);
             theme::row(ui, 44.0, |ui| {
-                let hint = if pick_is_base {
+                let hint = if spoiled {
+                    "Сначала лучше повторить подбор"
+                } else if pick_is_base {
                     "Обход не нужен: без него результат не хуже"
                 } else {
                     "Лучший выбран сам, можно нажать на другой"
@@ -752,6 +803,14 @@ impl App {
         let version = self.local_version.clone().unwrap_or_else(|| "?".into());
         let game = self.status.as_ref().map(|s| s.game.summary()).unwrap_or_default();
         let mut sections = self.report_sections();
+        let control = self.picker.control.as_ref().map(|c| c.report_lines(&targets, &self.picker.results)).unwrap_or_default();
+        if !control.is_empty() {
+            sections.push(("Контроль подбора".into(), control));
+        }
+        let video = self.video.report();
+        if !video.is_empty() {
+            sections.push(("Проверка видео YouTube".into(), video));
+        }
         let log: Vec<String> = self.log.iter().rev().take(60).rev().map(|e| format!("{} [{}] {}", e.time, e.lvl.tag(), e.text)).collect();
         self.spawn(ctx, move |p, tx| {
             super::send(tx, Lvl::Info, "Собираю отчёт: запускаю диагностику…");
@@ -857,6 +916,7 @@ impl App {
         if crate::core::settings::ray_gateway() || gw.as_ref().is_some_and(|i| i.forwarding) {
             out.push(("Компьютер как шлюз".into(), vec![crate::core::gateway::report_line(gw.as_ref())]));
         }
+        out.push(("Хот-спот".into(), self.spot.report()));
         let devices = crate::core::lanproxy::control::report_lines();
         if !devices.is_empty() {
             out.push(("Раздача: что запрашивают устройства".into(), devices));
@@ -898,6 +958,7 @@ impl App {
             return;
         }
         match self.picker.auto_choice(current.as_deref()) {
+            picker::Choice::Unstable => self.toast(ctx, Lvl::Info, "Во время подбора сеть работала нестабильно, результатам нельзя доверять. Приём оставил как есть, попробуйте позже"),
             picker::Choice::NoBlocks => self.toast(ctx, Lvl::Info, "Без обхода всё открывается: похоже, провайдер сейчас ничего не блокирует. Приём оставил как есть"),
             picker::Choice::Keep(Some(name)) => self.toast(
                 ctx,
@@ -982,6 +1043,9 @@ impl App {
     }
 
     pub(super) fn warp_blocks_checks(&mut self, then: super::AfterWarp) -> bool {
+        if self.video_busy() {
+            return true;
+        }
         let on = self.warp_in_the_way();
         if on {
             self.after_warp = Some(then);
@@ -1006,6 +1070,7 @@ impl App {
                     self.start_pick(ctx);
                 }
             }
+            super::AfterWarp::Video => self.video_start(),
             super::AfterWarp::Sites => self.start_site_check(ctx),
             super::AfterWarp::SiteRecheck(urls) => {
                 self.start_site_recheck(ctx, urls);
@@ -1083,6 +1148,8 @@ impl App {
         let st = &mut self.picker;
         st.targets = targets.clone();
         st.results.clear();
+        st.control = None;
+        st.extra = 1;
         st.chosen = None;
         st.running = true;
         st.phase = 0;
@@ -1094,10 +1161,11 @@ impl App {
         self.busy = true;
         self.last_action = ctx.input(|i| i.time);
         self.note(Lvl::Info, format!("Подбор: приёмов {}, проверок на каждый {}", list.len(), targets.len()));
+        let thorough = crate::core::TEST_BUILD && self.picker.full_report;
         let gf = crate::core::gamefilter::load(&p);
         let (tx, ctx2) = (self.tx.clone(), ctx.clone());
         std::thread::spawn(move || {
-            picker::run(p, list, targets, gf, add_to, cancel, move |e| {
+            picker::run(p, list, targets, gf, add_to, thorough, cancel, move |e| {
                 let _ = tx.send(Msg::Pick(e));
                 ctx2.request_repaint();
             });
@@ -1268,7 +1336,7 @@ fn tip_text(o: &Outcome, targets: &[Target], cats: &[String], noisy: &[bool]) ->
             if b > 0 {
                 Some(format!("{c}: {a} из {b}"))
             } else {
-                masked(targets, c, noisy).then(|| format!("{c}: не в счёт, недоступен и без обхода, и со всеми приёмами"))
+                masked(targets, c, noisy).then(|| format!("{c}: не в счёт, по этим проверкам приёмы не сравнить"))
             }
         })
         .flatten()

@@ -41,7 +41,8 @@ SOFTWARE.
 zapret-discord-youtube — https://github.com/Flowseal/zapret-discord-youtube
 ==============================================================================
 Используется: списки доменов и IP, часть файлов фейковых пакетов, параметры
-стратегий, перенесённые в приёмы RayOfLight.
+стратегий, перенесённые в приёмы RayOfLight, и способ компенсации окна TCP
+(wssize-compensate), переписанный на Rust.
 
 MIT License
 

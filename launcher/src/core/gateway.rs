@@ -59,8 +59,10 @@ pub fn mask(prefix: u8) -> String {
 }
 
 fn set(index: u32, on: bool) -> anyhow::Result<()> {
-    let state = if on { "forwarding=enabled" } else { "forwarding=disabled" };
-    let (ok, out) = run_hidden("netsh", &["interface", "ipv4", "set", "interface", &index.to_string(), state]);
+    let index = index.to_string();
+    let mut args = vec!["interface", "ipv4", "set", "interface", &index];
+    args.extend_from_slice(if on { &["forwarding=enabled", "store=active"][..] } else { &["forwarding=disabled"][..] });
+    let (ok, out) = run_hidden("netsh", &args);
     if ok {
         Ok(())
     } else {
@@ -70,7 +72,10 @@ fn set(index: u32, on: bool) -> anyhow::Result<()> {
 
 pub fn apply(on: bool) -> anyhow::Result<String> {
     let i = iface().ok_or_else(|| anyhow::anyhow!("не найдена сетевая карта с выходом в интернет"))?;
-    if i.forwarding != on {
+    if !on && super::hotspot::is_on() {
+        return Ok("Компьютер как шлюз выключен. Пересылка нужна хот-споту, поэтому она осталась включённой".into());
+    }
+    if !on || !i.forwarding {
         set(i.index, on)?;
     }
     Ok(if on {

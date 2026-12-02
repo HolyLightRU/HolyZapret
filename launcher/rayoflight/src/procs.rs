@@ -118,6 +118,25 @@ pub fn tcp_table() -> Vec<(Conn, u32)> {
     out
 }
 
+pub fn tcp_v4() -> Vec<crate::ws::Key> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedTcpTable, TCP_TABLE_OWNER_PID_CONNECTIONS};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let mut size = 0u32;
+    let mut buf;
+    unsafe {
+        GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0);
+        buf = vec![0u8; size as usize + 4096];
+        size = buf.len() as u32;
+        if GetExtendedTcpTable(buf.as_mut_ptr() as _, &mut size, 0, AF_INET as u32, TCP_TABLE_OWNER_PID_CONNECTIONS, 0) != 0 {
+            return Vec::new();
+        }
+    }
+    let n = u32_at(&buf, 0) as usize;
+    let ip = |b: &[u8]| IpAddr::V4(Ipv4Addr::new(b[0], b[1], b[2], b[3]));
+    let port = |b: &[u8]| u16::from_be_bytes([b[0], b[1]]);
+    buf[4..].chunks_exact(24).take(n).map(|b| (ip(&b[4..]), port(&b[8..]), ip(&b[12..]), port(&b[16..]))).collect()
+}
+
 pub fn udp_table() -> Vec<(u16, u32)> {
     use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
     use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6};
@@ -146,6 +165,22 @@ pub fn udp_table() -> Vec<(u16, u32)> {
         }
     }
     out
+}
+
+pub fn udp_v4() -> Vec<(Ipv4Addr, u16)> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetExtendedUdpTable, UDP_TABLE_OWNER_PID};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    let mut size = 0u32;
+    unsafe {
+        GetExtendedUdpTable(std::ptr::null_mut(), &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0);
+        let mut buf = vec![0u8; size as usize + 4096];
+        size = buf.len() as u32;
+        if GetExtendedUdpTable(buf.as_mut_ptr() as _, &mut size, 0, AF_INET as u32, UDP_TABLE_OWNER_PID, 0) != 0 {
+            return Vec::new();
+        }
+        let n = u32_at(&buf, 0) as usize;
+        buf[4..].chunks_exact(12).take(n).map(|r| (Ipv4Addr::new(r[0], r[1], r[2], r[3]), u16::from_be_bytes([r[4], r[5]]))).collect()
+    }
 }
 
 pub fn process_names() -> HashMap<u32, String> {

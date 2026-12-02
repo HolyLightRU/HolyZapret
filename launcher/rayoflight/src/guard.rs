@@ -22,6 +22,11 @@ pub fn take_fault() -> bool {
 }
 
 pub const TEST: bool = option_env!("HZ_CHANNEL").is_some();
+pub const LOCAL: bool = local(option_env!("HZ_CHANNEL"));
+
+const fn local(channel: Option<&str>) -> bool {
+    matches!(channel, Some(c) if matches!(c.as_bytes(), b"test"))
+}
 pub const ORDER_FILE: &str = "guard-test.txt";
 
 static STUCK: AtomicBool = AtomicBool::new(false);
@@ -135,6 +140,15 @@ impl Restarts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fault_checks_work_only_in_local_builds() {
+        assert!(local(Some("test")));
+        assert!([None, Some(""), Some("beta"), Some("testing")].iter().all(|c| !local(*c)));
+        let channel = option_env!("HZ_CHANNEL");
+        assert_eq!((TEST, LOCAL), (channel.is_some(), channel == Some("test")));
+        println!("канал {channel:?}: тестовая {TEST}, локальная {LOCAL}");
+    }
 
     fn polls(w: &mut Watch, p: &Pulse, n: u32) -> Option<Why> {
         (0..n).find_map(|_| w.poll(p, POLL, false))

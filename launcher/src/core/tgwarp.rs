@@ -153,7 +153,7 @@ pub mod fake {
     use super::*;
 
     pub fn socks() -> (u16, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap();
         let port = l.local_addr().unwrap().port();
         let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let h = hits.clone();
@@ -219,7 +219,7 @@ mod tests {
             let mut back = [0u8; 7];
             s.read_exact(&mut back).await.unwrap();
             assert_eq!(&back, b"mtproto");
-            let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+            let closed = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap().local_addr().unwrap();
             assert!(connect(closed, "149.154.167.51:443".parse().unwrap()).await.is_err());
         });
         assert_eq!(hits.load(Ordering::Relaxed), 1);

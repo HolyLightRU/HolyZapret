@@ -213,7 +213,7 @@ pub fn public(ip: &IpAddr) -> bool {
 }
 
 fn routed_ip() -> Option<IpAddr> {
-    let s = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    let s = rayoflight::ports::udp(Ipv4Addr::UNSPECIFIED).ok()?;
     s.connect("8.8.8.8:53").ok()?;
     let ip = s.local_addr().ok()?.ip();
     (is_lan(&ip) && !ip.is_loopback()).then_some(ip)
@@ -429,7 +429,9 @@ async fn udp_relay(mut s: TcpStream, stats: Arc<Stats>, local: bool) -> anyhow::
         IpAddr::V4(v) => v,
         IpAddr::V6(v) => v.to_ipv4_mapped().unwrap_or(Ipv4Addr::LOCALHOST),
     };
-    let relay = tokio::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).await?;
+    let relay = rayoflight::ports::udp(Ipv4Addr::UNSPECIFIED)?;
+    relay.set_nonblocking(true)?;
+    let relay = tokio::net::UdpSocket::from_std(relay)?;
     let mut reply = vec![5, 0, 0, 1];
     reply.extend_from_slice(&here.octets());
     reply.extend_from_slice(&relay.local_addr()?.port().to_be_bytes());
@@ -549,13 +551,14 @@ impl Drop for Counted {
 async fn handle(mut s: TcpStream, stats: Arc<Stats>, port: u16, local: bool) -> anyhow::Result<()> {
     let peer = s.peer_addr()?.ip();
     let mut first = [0u8; 1];
-    let parsed = timeout(HANDSHAKE, async {
-        s.peek(&mut first).await?;
-        request(&mut s, first[0]).await
-    })
-    .await
-    .map_err(|_| anyhow::anyhow!("клиент не прислал запрос"))
-    .and_then(|r| r);
+    let got = match timeout(HANDSHAKE, s.peek(&mut first)).await {
+        Ok(r) => r?,
+        Err(_) => 0,
+    };
+    if got == 0 {
+        return Ok(());
+    }
+    let parsed = timeout(HANDSHAKE, request(&mut s, first[0])).await.map_err(|_| anyhow::anyhow!("запрос пришёл не целиком")).and_then(|r| r);
     let (req, extra, agent) = match parsed {
         Ok(r) => r,
         Err(e) => {
@@ -734,7 +737,7 @@ mod tests {
     }
 
     fn echo() -> u16 {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = rayoflight::ports::tcp(Ipv4Addr::LOCALHOST).unwrap();
         let p = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -819,6 +822,9 @@ mod tests {
     fn opening_the_page_is_not_a_connected_device() {
         let p = echo();
         let mut handle = start_on("127.0.0.1", 18898, true).unwrap();
+        drop(std::net::TcpStream::connect(("127.0.0.1", 18898)).unwrap());
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(handle.stats.devices.lock().unwrap().is_empty(), "пустое соединение браузера не ошибка и не устройство");
         let mut page = std::net::TcpStream::connect(("127.0.0.1", 18898)).unwrap();
         page.write_all(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUser-Agent: Mozilla/5.0 (Linux; Android 10; K)\r\n\r\n").unwrap();
         let _ = page.read(&mut [0u8; 64]);
@@ -837,12 +843,13 @@ mod tests {
         assert_eq!(handle.stats.active.load(Ordering::Relaxed), 0);
         let devices = handle.stats.devices.lock().unwrap().clone();
         assert_eq!(device_kind(&devices[&"127.0.0.1".parse::<IpAddr>().unwrap()].agents), Some("Android"), "модель запомнилась со страницы");
+        assert!(devices[&"127.0.0.1".parse::<IpAddr>().unwrap()].errors.is_empty());
         handle.stop();
     }
 
     #[test]
     fn socks_udp_associate_relays() {
-        let echo = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let echo = rayoflight::ports::udp(Ipv4Addr::LOCALHOST).unwrap();
         let ep = echo.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let mut b = [0u8; 2048];
@@ -860,7 +867,7 @@ mod tests {
         c.read_exact(&mut rep).unwrap();
         assert_eq!(&rep[..4], &[5, 0, 0, 1]);
         let relay = SocketAddr::from((Ipv4Addr::new(rep[4], rep[5], rep[6], rep[7]), u16::from_be_bytes([rep[8], rep[9]])));
-        let u = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let u = rayoflight::ports::udp(Ipv4Addr::LOCALHOST).unwrap();
         u.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut pkt = vec![0, 0, 0, 1, 127, 0, 0, 1];
         pkt.extend_from_slice(&ep.to_be_bytes());
@@ -879,7 +886,7 @@ mod tests {
         u.send_to(&named, relay).unwrap();
         let n = u.recv(&mut back).unwrap();
         assert_eq!(&back[10..n], b"call");
-        let stranger = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let stranger = rayoflight::ports::udp(Ipv4Addr::LOCALHOST).unwrap();
         let _ = stranger.send_to(&pkt, relay);
         u.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
         assert!(u.recv(&mut back).is_err());

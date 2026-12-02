@@ -425,8 +425,10 @@ impl Resolver {
 
 pub type Wanted = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 pub type Avoid = Arc<dyn Fn(&str) -> Vec<IpAddr> + Send + Sync>;
+pub type Seen = Arc<dyn Fn(&str, &[IpAddr]) + Send + Sync>;
+pub type Told = Arc<dyn Fn(&str, &'static str) + Send + Sync>;
 
-pub fn start(lib: Lib, priority: i16, wanted: Wanted, avoid: Avoid, ended: Arc<AtomicBool>, log: Arc<Log>) -> Result<Arc<Resolver>, String> {
+pub fn start(lib: Lib, priority: i16, wanted: Wanted, avoid: Avoid, told: Told, seen: Option<Seen>, ended: Arc<AtomicBool>, log: Arc<Log>) -> Result<Arc<Resolver>, String> {
     let handle = Arc::new(lib.open(FILTER, windivert::LAYER_NETWORK, priority, 0).map_err(|e| format!("DNS: перехват не включился: {e}"))?);
     let resolver = Arc::new(Resolver::new());
     log.line(&format!("DNS: чиню ответы провайдера для сайтов из списков через {}", SERVERS.join(", ")));
@@ -445,7 +447,7 @@ pub fn start(lib: Lib, priority: i16, wanted: Wanted, avoid: Avoid, ended: Arc<A
         let mut buf = vec![0u8; windivert::MAX_PACKET];
         while let Some((len, addr)) = handle.recv(&mut buf) {
             let pkt = buf[..len].to_vec();
-            handle_packet(&handle, &r, &wanted, &avoid, &log, pkt, addr);
+            handle_packet(&handle, &r, &wanted, &avoid, &told, seen.as_ref(), &log, pkt, addr);
         }
     });
     std::thread::spawn(flush_cache);
@@ -465,7 +467,14 @@ pub fn frozen_in(msg: &[u8], avoid: &[IpAddr]) -> bool {
     !avoid.is_empty() && answers(msg).is_some_and(|a| a.addrs.iter().any(|ip| avoid.contains(ip)))
 }
 
-fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid: &Avoid, log: &Arc<Log>, pkt: Vec<u8>, addr: Address) {
+fn tell(seen: Option<&Seen>, name: &str, msg: &[u8]) {
+    if let Some(seen) = seen.filter(|_| crate::qwatch::is_server(name)) {
+        seen(name, &answers(msg).map(|a| a.addrs).unwrap_or_default());
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid: &Avoid, told: &Told, seen: Option<&Seen>, log: &Arc<Log>, pkt: Vec<u8>, addr: Address) {
     let Some(u) = packet::parse_udp(&pkt) else {
         handle.send(&pkt, &addr);
         return;
@@ -478,15 +487,18 @@ fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid
     if verdict(payload, q.qtype) == Verdict::Fine {
         let skip = avoid(&q.name);
         if !frozen_in(payload, &skip) {
+            tell(seen, &q.name, payload);
             handle.send(&pkt, &addr);
             return;
         }
-        let (handle, r, log) = (handle.clone(), r.clone(), log.clone());
+        let (handle, r, log, told, seen) = (handle.clone(), r.clone(), log.clone(), told.clone(), seen.cloned());
         std::thread::spawn(move || {
             let Some(u) = packet::parse_udp(&pkt) else { return };
             match r.avoiding(&q.name, q.qtype, &skip) {
                 Some(good) => {
+                    tell(seen.as_ref(), &q.name, &good);
                     handle.send(&packet::udp_like(&u, &with_id(&good, q.id)), &addr);
+                    told(&q.name, "moved");
                     if r.should_note(&q.name, Instant::now()) {
                         let ips: Vec<String> = answers(&good).map(|a| a.addrs.iter().take(2).map(|ip| ip.to_string()).collect()).unwrap_or_default();
                         log.line(&format!("DNS: {} — сервер обрывал загрузку, взят другой адрес {}", q.name, ips.join(", ")));
@@ -506,12 +518,14 @@ fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid
         handle.send(&pkt, &addr);
         return;
     }
-    let (handle, r, log) = (handle.clone(), r.clone(), log.clone());
+    let (handle, r, log, told, seen) = (handle.clone(), r.clone(), log.clone(), told.clone(), seen.cloned());
     std::thread::spawn(move || {
         let Some(u) = packet::parse_udp(&pkt) else { return };
         match r.fix(u.payload(), Instant::now()) {
             Some(Fix::Replaced(good, q, v)) => {
+                tell(seen.as_ref(), &q.name, &good);
                 handle.send(&packet::udp_like(&u, &good), &addr);
+                told(&q.name, "fixed");
                 if r.should_note(&q.name, Instant::now()) {
                     log.line(&format!("DNS: {} — {}, адрес взят у шифрованного DNS", q.name, v.text()));
                 }
@@ -521,6 +535,9 @@ fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid
             }
             Some(Fix::Failed) => {
                 handle.send(&pkt, &addr);
+                if let Some(q) = question(u.payload()) {
+                    told(&q.name, "failed");
+                }
                 if let Some(q) = question(u.payload()).filter(|q| r.should_note(&q.name, Instant::now())) {
                     log.line(&format!("DNS: {} — {}, шифрованный DNS не ответил", q.name, verdict(u.payload(), q.qtype).text()));
                 }

@@ -258,12 +258,22 @@ impl<A: Clone> Engine<A> {
         let single = held.len() == 1;
         let dcid = held.first().and_then(|(r, _)| packet::parse_udp(r)).and_then(|u| quic::long_dcid(u.payload()).map(<[u8]>::to_vec));
         let host = quic::sni(hello);
-        let owner = self.owner_of(key.0, key.1, key.2, key.3, now);
+        let owner = self.owner_of(key.0, key.1, key.2, key.3, true, now);
         let (wanted, why, _) = self.verdict(host.as_deref(), &key.2, key.3, true, &owner);
         let who = Self::who(&host, &owner);
         let Some(cfg) = self.quic.clone() else { return Action::Send(held) };
         let mode = if cfg.mode == QuicMode::Adaptive { self.quic_choose(host.as_deref()) } else { cfg.mode };
+        if let Some(ws) = self.ws.as_ref().filter(|_| wanted && key.2.is_ipv4() && host.as_deref().is_some_and(crate::ws::is_server)) {
+            ws.learn(&key.2, now);
+        }
+        let video = self.ws_for(host.as_deref(), &key).filter(|w| wanted && !w.auto);
+        let cut = self.note_server(host.as_deref(), key.2) && self.no_video_quic;
+        let server = host.as_deref().is_some_and(crate::qwatch::is_server);
+        let mode = if cut || video.is_some() || host.as_deref().is_some_and(|h| self.quic_off(h)) { QuicMode::Block } else { mode };
         let tech = mode.tech();
+        if let Some(w) = self.qwatch.as_ref().filter(|_| server && (!wanted || mode != QuicMode::Block)) {
+            w.begin(key, wanted.then_some(tech), w.now());
+        }
         if !wanted {
             self.stats.skipped += 1;
             self.record(&host, &owner, false, why, None);
@@ -323,12 +333,12 @@ impl<A: Clone> Engine<A> {
                 }
             }
         }
-        self.pending.insert(key, Pending { host, tech, since: now, id, ack0: None, dcid, bg: false, node: None, fname: None });
+        self.pending.insert(key, Pending { host, tech, since: now, id, ack0: None, dcid, bg: false, node: None, fname: None, swap: false, src: Some(key.0) });
         Action::Send(out)
     }
 
     fn quic_choose(&self, host: Option<&str>) -> QuicMode {
-        host.and_then(|h| self.qmemory.get(h)).map(|m| ROTATION[m.idx.min(ROTATION.len() - 1)]).unwrap_or(QuicMode::Fake)
+        host.map(|h| ROTATION[self.quic_idx(h)]).unwrap_or(QuicMode::Fake)
     }
 
     pub(super) fn quic_adaptive(&self) -> bool {
@@ -341,7 +351,14 @@ impl<A: Clone> Engine<A> {
             return;
         }
         let cur = ROTATION.iter().position(|m| m.tech() == p.tech);
+        let known = self.qmemory.get(&h).copied().unwrap_or_default();
+        let joined = self.join_group(&h, &known);
+        self.video_learn(&h, p, outcome);
         let m = self.qmemory.entry_or(&h, Memory::default);
+        if let Some(idx) = joined {
+            m.idx = idx;
+            m.streak = 0;
+        }
         let here = cur == Some(m.idx.min(ROTATION.len() - 1));
         if outcome == Outcome::Answered {
             m.ok += 1;
@@ -356,24 +373,25 @@ impl<A: Clone> Engine<A> {
             if m.streak >= SWITCH_AFTER && m.idx + 1 < ROTATION.len() {
                 m.idx += 1;
                 m.streak = 0;
+                if m.idx + 1 == ROTATION.len() {
+                    self.video_server_blocked(&h, p.since);
+                }
             }
         }
     }
 
     pub(super) fn quic_memory_lines(&self) -> Vec<(String, String)> {
-        if !self.quic_adaptive() {
-            return Vec::new();
-        }
-        self.qmemory.by_age().into_iter().map(|(h, m)| (h.clone(), format!("{}\t{}\t{}", ROTATION[m.idx.min(ROTATION.len() - 1)].tech(), m.ok, m.fails))).collect()
+        let last = ROTATION.len() - 1;
+        self.qmemory.by_age().into_iter().filter(|(h, m)| !(m.idx >= last && super::quicsite::is_video(h))).map(|(h, m)| (h.clone(), format!("{}\t{}\t{}", ROTATION[m.idx.min(ROTATION.len() - 1)].tech(), m.ok, m.fails))).collect()
     }
 
     pub(super) fn quic_load(&mut self, host: &str, tech: &str, ok: u32, fails: u32) -> bool {
-        if !self.quic_adaptive() {
+        let Some(idx) = ROTATION.iter().position(|m| m.tech() == tech) else { return false };
+        if idx + 1 == ROTATION.len() && super::quicsite::is_video(host) {
             return false;
         }
-        let Some(idx) = ROTATION.iter().position(|m| m.tech() == tech) else { return false };
         self.qmemory.insert(host, Memory { idx, ok, fails, ..Default::default() });
-        true
+        self.quic_adaptive()
     }
 
     pub fn quic_memory_of(&self, host: &str) -> Option<(&'static str, Memory)> {
@@ -395,6 +413,7 @@ impl<A: Clone> Engine<A> {
     }
 
     pub(super) fn expire_quic(&mut self, now: Instant) -> Vec<(Vec<u8>, A)> {
+        self.expire_quic_sites(now);
         let mut out = Vec::new();
         for f in self.qflows.values_mut() {
             if f.state == State::Collect && now.duration_since(f.since) >= REASM_WAIT {

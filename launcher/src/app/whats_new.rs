@@ -41,6 +41,7 @@ impl App {
         let Some((version, body)) = self.whats_new.as_ref() else { return };
         let lines = parse(body);
         let version = version.clone();
+        let ahead = crate::core::selfupdate::is_newer(env!("CARGO_PKG_VERSION"), &version);
         let mut close = false;
         let frame = egui::Frame::new()
             .fill(Color32::from_rgba_unmultiplied(26, 22, 32, 250))
@@ -50,7 +51,7 @@ impl App {
         let modal = egui::Modal::new(egui::Id::NULL.with("whats_new")).frame(frame).show(ctx, |ui| {
             ui.set_width(480.0);
             ui.label(theme::gradient_text(&format!("Что нового в HolyZapret {version}"), 18.0, theme::PINK, CYAN));
-            ui.label(RichText::new("Лаунчер обновился. Вот что изменилось").color(Color32::from_gray(170)).size(12.5));
+            ui.label(RichText::new(if ahead { "Вот что изменится после обновления" } else { "Лаунчер обновился. Вот что изменилось" }).color(Color32::from_gray(170)).size(12.5));
             ui.add_space(8.0);
             let h = (ctx.content_rect().height() - 220.0).clamp(160.0, 380.0);
             egui::ScrollArea::vertical().max_height(h).auto_shrink([false, true]).show(ui, |ui| {
@@ -96,7 +97,9 @@ impl App {
             });
         });
         if close || super::modal_close(ctx, &modal) {
-            crate::core::settings::set_seen_version(&version);
+            if !ahead {
+                crate::core::settings::set_seen_version(&version);
+            }
             self.whats_new = None;
         }
     }

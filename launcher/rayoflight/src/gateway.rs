@@ -4,18 +4,25 @@ use crate::run::{self, Args, Log};
 use crate::windivert::{self, Address, Handle, Shutter};
 use crate::{sys, watch};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-pub struct Gateway {
-    handle: Arc<Handle>,
-    redirects: Option<Arc<Handle>>,
-    engine: Arc<Mutex<Engine<Address>>>,
-    threads: Mutex<Vec<JoinHandle<()>>>,
-    pub dropped: Arc<AtomicU64>,
-    pub failed: Arc<AtomicU64>,
+const LOOK_EVERY: Duration = Duration::from_secs(2);
+const POLL: Duration = Duration::from_millis(100);
+const OFF_LOOKS: u32 = 2;
+const FAIL_LOOKS: u32 = 15;
+const NOTES: u32 = 20;
+
+pub trait Side: Send + Sync {
+    fn tick(&self, log: &Log);
+    fn set_network(&self, net: crate::tunnel::Network);
+    fn totals(&self) -> (u64, u64, u64);
+    fn take_redeemed(&self) -> Vec<Instant>;
+    fn recent(&self) -> VecDeque<Decision>;
+    fn stats_line(&self) -> String;
+    fn finish(&self, log: &Log);
 }
 
 fn send_all(h: &Handle, out: Vec<(Vec<u8>, Address)>, failed: &AtomicU64) {
@@ -24,6 +31,15 @@ fn send_all(h: &Handle, out: Vec<(Vec<u8>, Address)>, failed: &AtomicU64) {
             failed.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+pub struct Gateway {
+    handle: Arc<Handle>,
+    redirects: Option<Arc<Handle>>,
+    engine: Arc<Mutex<Engine<Address>>>,
+    threads: Mutex<Vec<JoinHandle<()>>>,
+    pub dropped: Arc<AtomicU64>,
+    pub failed: Arc<AtomicU64>,
 }
 
 pub fn mode_for(experiment: &str) -> Mode {
@@ -41,25 +57,94 @@ pub fn route_interface() -> Option<u32> {
     (unsafe { GetBestInterface(dst, &mut idx) } == 0).then_some(idx)
 }
 
-fn ensure_forwarding(log: &Log) {
-    use std::os::windows::process::CommandExt;
-    let Some(idx) = route_interface() else {
-        log.line("шлюз: не найдена сетевая карта с выходом в интернет");
-        return;
-    };
-    let out = std::process::Command::new("netsh")
-        .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled"])
-        .creation_flags(0x0800_0000)
-        .output();
-    match out {
-        Ok(o) if o.status.success() => log.line(&format!("шлюз: пересылка включена на сетевой карте {idx}")),
-        Ok(o) => log.line(&format!("шлюз: пересылку не удалось включить: {}", String::from_utf8_lossy(&o.stdout).trim())),
-        Err(e) => log.line(&format!("шлюз: netsh не запустился: {e}")),
+fn forwarding(idx: u32) -> Option<bool> {
+    use windows_sys::Win32::NetworkManagement::IpHelper::{GetIpInterfaceEntry, InitializeIpInterfaceEntry, MIB_IPINTERFACE_ROW};
+    use windows_sys::Win32::Networking::WinSock::AF_INET;
+    unsafe {
+        let mut row: MIB_IPINTERFACE_ROW = std::mem::zeroed();
+        InitializeIpInterfaceEntry(&mut row);
+        row.Family = AF_INET;
+        row.InterfaceIndex = idx;
+        (GetIpInterfaceEntry(&mut row) == 0).then_some(row.ForwardingEnabled)
     }
 }
 
-pub fn start(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, log: &Arc<Log>) -> Result<Gateway, String> {
-    ensure_forwarding(log);
+fn enable_forwarding(idx: u32) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let out = std::process::Command::new("netsh")
+        .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled", "store=active"])
+        .creation_flags(0x0800_0000)
+        .output()
+        .map_err(|e| format!("netsh не запустился: {e}"))?;
+    if out.status.success() { Ok(()) } else { Err(String::from_utf8_lossy(&out.stdout).trim().to_string()) }
+}
+
+fn ensure_forwarding(log: &Log) -> Option<u32> {
+    let Some(idx) = route_interface() else {
+        log.line("шлюз: не найдена сетевая карта с выходом в интернет");
+        return None;
+    };
+    if forwarding(idx) == Some(true) {
+        log.line(&format!("шлюз: пересылка на сетевой карте {idx} уже включена"));
+        return Some(idx);
+    }
+    match enable_forwarding(idx) {
+        Ok(()) => log.line(&format!("шлюз: пересылка включена на сетевой карте {idx}")),
+        Err(e) => log.line(&format!("шлюз: пересылку не удалось включить: {e}")),
+    }
+    Some(idx)
+}
+
+#[derive(Default)]
+struct Keeper {
+    off: u32,
+    wait: u32,
+    notes: u32,
+}
+
+impl Keeper {
+    fn needs_turning_on(&mut self, state: Option<bool>) -> bool {
+        self.wait = self.wait.saturating_sub(1);
+        self.off = if state == Some(false) { self.off + 1 } else { 0 };
+        self.off >= OFF_LOOKS && self.wait == 0
+    }
+
+    fn turned_on(&mut self, idx: u32, result: Result<(), String>) -> Option<String> {
+        self.off = 0;
+        let text = match result {
+            Ok(()) => format!("шлюз: пересылка на сетевой карте {idx} была выключена, включаю снова"),
+            Err(e) => {
+                self.wait = FAIL_LOOKS;
+                format!("шлюз: пересылка на сетевой карте {idx} выключена, вернуть её не удалось: {e}")
+            }
+        };
+        self.notes += 1;
+        (self.notes <= NOTES).then_some(text)
+    }
+}
+
+fn keep_forwarding(idx: u32, ended: &AtomicBool, log: &Log) {
+    let over = || ended.load(Ordering::SeqCst) || sys::stopping();
+    let mut keeper = Keeper::default();
+    let mut at = Instant::now();
+    while !over() {
+        std::thread::sleep(POLL);
+        if at.elapsed() < LOOK_EVERY {
+            continue;
+        }
+        at = Instant::now();
+        if keeper.needs_turning_on(forwarding(idx))
+            && !over()
+            && let Some(text) = keeper.turned_on(idx, enable_forwarding(idx))
+        {
+            log.line(&text);
+        }
+    }
+}
+
+pub fn start(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, ended: &Arc<AtomicBool>, log: &Arc<Log>) -> Result<Gateway, String> {
+    let card = ensure_forwarding(log);
+    crate::hotspot::look();
     let filter = run::forward_filter(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp);
     let handle = Arc::new(lib.open(&filter, windivert::LAYER_NETWORK_FORWARD, args.priority, 0)?);
     let redirects = match lib.open(watch::REDIRECT_FILTER, windivert::LAYER_NETWORK, args.priority, 0) {
@@ -86,7 +171,11 @@ pub fn start(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCf
             let mut buf = vec![0u8; windivert::MAX_PACKET];
             while let Some((len, addr)) = h.recv(&mut buf) {
                 let raw = &buf[..len];
-                let act = engine.lock().map(|mut e| e.handle(raw, addr, Instant::now())).unwrap_or(Action::Pass);
+                let act = if crate::hotspot::from_guest(raw) {
+                    Action::Pass
+                } else {
+                    engine.lock().map(|mut e| e.handle(raw, addr, Instant::now())).unwrap_or(Action::Pass)
+                };
                 match act {
                     Action::Pass => {
                         if !h.send(raw, &addr) {
@@ -109,6 +198,10 @@ pub fn start(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCf
             }
         }));
     }
+    if let Some(idx) = card {
+        let (ended, log) = (ended.clone(), log.clone());
+        threads.push(std::thread::spawn(move || keep_forwarding(idx, &ended, &log)));
+    }
     log.line(&format!("шлюз включён: обрабатываю соединения устройств, для которых этот компьютер — шлюз, приём {}", mode_for(&args.experiment).name()));
     Ok(Gateway { handle, redirects, engine, threads: Mutex::new(threads), dropped, failed })
 }
@@ -121,8 +214,10 @@ impl Gateway {
         }
         v
     }
+}
 
-    pub fn tick(&self, log: &Log) {
+impl Side for Gateway {
+    fn tick(&self, log: &Log) {
         let (out, notes) = self.engine.lock().map(|mut e| (e.expire(Instant::now()), std::mem::take(&mut e.notes))).unwrap_or_default();
         send_all(&self.handle, out, &self.failed);
         for n in notes {
@@ -130,19 +225,25 @@ impl Gateway {
         }
     }
 
-    pub fn totals(&self) -> (u64, u64, u64) {
+    fn set_network(&self, net: crate::tunnel::Network) {
+        if let Ok(mut e) = self.engine.lock() {
+            e.set_network(net);
+        }
+    }
+
+    fn totals(&self) -> (u64, u64, u64) {
         self.engine.lock().map(|e| (e.stats.handled, e.stats.answered, e.stats.reset + e.stats.silent)).unwrap_or_default()
     }
 
-    pub fn take_redeemed(&self) -> Vec<Instant> {
+    fn take_redeemed(&self) -> Vec<Instant> {
         self.engine.lock().map(|mut e| e.take_redeemed()).unwrap_or_default()
     }
 
-    pub fn recent(&self) -> VecDeque<Decision> {
+    fn recent(&self) -> VecDeque<Decision> {
         self.engine.lock().map(|e| e.recent.clone()).unwrap_or_default()
     }
 
-    pub fn stats_line(&self) -> String {
+    fn stats_line(&self) -> String {
         let s = self.engine.lock().map(|e| run::stats_line(&e.stats, e.flows())).unwrap_or_default();
         format!(
             "шлюз: {s}; сообщений «иди к роутеру» выброшено {}, пакетов не отправлено {}",
@@ -151,7 +252,7 @@ impl Gateway {
         )
     }
 
-    pub fn finish(&self, log: &Log) {
+    fn finish(&self, log: &Log) {
         for t in self.threads.lock().map(|mut v| std::mem::take(&mut *v)).unwrap_or_default() {
             let _ = t.join();
         }
@@ -161,9 +262,11 @@ impl Gateway {
     }
 }
 
-pub fn merge(main: &VecDeque<Decision>, gateway: Option<VecDeque<Decision>>) -> VecDeque<Decision> {
-    let Some(g) = gateway.filter(|g| !g.is_empty()) else { return main.clone() };
-    let mut all: Vec<Decision> = main.iter().cloned().chain(g).collect();
+pub fn merge(main: &VecDeque<Decision>, sides: Vec<VecDeque<Decision>>) -> VecDeque<Decision> {
+    if sides.iter().all(VecDeque::is_empty) {
+        return main.clone();
+    }
+    let mut all: Vec<Decision> = main.iter().cloned().chain(sides.into_iter().flatten()).collect();
     all.sort_by(|a, b| a.time.cmp(&b.time));
     let skip = all.len().saturating_sub(RECENT);
     all.into_iter().skip(skip).collect()
@@ -181,11 +284,43 @@ mod tests {
     }
 
     #[test]
+    fn forwarding_is_turned_back_on_only_after_it_stays_off() {
+        let mut k = Keeper::default();
+        assert!(!k.needs_turning_on(Some(true)) && !k.needs_turning_on(None));
+        assert!(!k.needs_turning_on(Some(false)) && !k.needs_turning_on(Some(true)), "одно выключение на миг не считается");
+        assert!(!k.needs_turning_on(Some(false)) && !k.needs_turning_on(None), "карта пропала, состояние неизвестно");
+        assert!(!k.needs_turning_on(Some(false)) && k.needs_turning_on(Some(false)));
+        assert!(k.turned_on(20, Ok(())).is_some_and(|t| t.contains("20")));
+        assert!(!k.needs_turning_on(Some(false)) && k.needs_turning_on(Some(false)), "после успеха следит дальше");
+    }
+
+    #[test]
+    fn refusal_is_retried_rarely_and_does_not_flood_the_log() {
+        let mut k = Keeper::default();
+        k.needs_turning_on(Some(false));
+        assert!(k.needs_turning_on(Some(false)));
+        assert!(k.turned_on(20, Err("отказ".into())).is_some_and(|t| t.contains("отказ")));
+        let first = (1..=FAIL_LOOKS * 2).find(|_| k.needs_turning_on(Some(false)));
+        assert_eq!(first, Some(FAIL_LOOKS));
+        let written = (0..NOTES * 2).filter(|_| k.turned_on(20, Ok(())).is_some()).count() as u32;
+        assert_eq!(written, NOTES - 1);
+    }
+
+    #[test]
+    fn forwarding_of_the_real_card_is_readable() {
+        if let Some(idx) = route_interface() {
+            assert!(forwarding(idx).is_some());
+        }
+        assert_eq!(forwarding(u32::MAX), None);
+    }
+
+    #[test]
     fn merge_keeps_time_order() {
         let d = |t: &str, id: u64| Decision { id, technique: None, outcome: None, time: t.into(), host: None, app: None, pid: None, handled: true, why: "", parts: 0 };
         let main: VecDeque<Decision> = vec![d("10:00:01", 1), d("10:00:05", 2)].into();
-        let merged = merge(&main, Some(vec![d("10:00:03", 7)].into()));
-        assert_eq!(merged.iter().map(|x| x.id).collect::<Vec<_>>(), vec![1, 7, 2]);
-        assert_eq!(merge(&main, None), main);
+        let merged = merge(&main, vec![vec![d("10:00:03", 7)].into(), vec![d("10:00:09", 8)].into()]);
+        assert_eq!(merged.iter().map(|x| x.id).collect::<Vec<_>>(), vec![1, 7, 2, 8]);
+        assert_eq!(merge(&main, vec![]), main);
+        assert_eq!(merge(&main, vec![VecDeque::new()]), main);
     }
 }

@@ -106,6 +106,9 @@ pub mod icon {
     pub const DEVICES: &str = "\u{E772}";
     pub const TV: &str = "\u{E7F4}";
     pub const GAME: &str = "\u{E7FC}";
+    pub const HELP: &str = "\u{E897}";
+    pub const RECORD: &str = "\u{E7C8}";
+    pub const WIFI: &str = "\u{E701}";
 }
 
 pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, glyph: &str, size: f32, color: Color32) {

@@ -110,6 +110,12 @@ pub fn take_refresh(version: &str) -> bool {
     k.set_value("ServiceRefreshed", &version).is_ok()
 }
 
+pub fn forget_refresh() {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.delete_value("ServiceRefreshed");
+    }
+}
+
 pub const DEFAULT_QUIC: &str = "adaptive";
 
 pub fn ray_quic() -> String {
@@ -136,6 +142,16 @@ pub fn set_ray_dns(on: bool) {
 
 pub fn ray_gateway() -> bool {
     RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_some_and(|k| read(&k, "RayGateway", false))
+}
+
+pub fn ray_hotspot() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_some_and(|k| read(&k, "RayHotspot", false))
+}
+
+pub fn set_ray_hotspot(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("RayHotspot", &(on as u32));
+    }
 }
 
 pub fn ray_warp() -> bool {
@@ -169,6 +185,20 @@ pub fn set_ray_autolist(on: bool) {
     }
 }
 
+pub fn ray_video() -> String {
+    if !super::TEST_BUILD {
+        return String::new();
+    }
+    let v = RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().and_then(|k| k.get_value::<String, _>("RayVideo").ok()).unwrap_or_default();
+    if rayoflight::desync::video(&v).is_some() { v } else { String::new() }
+}
+
+pub fn set_ray_video(v: &str) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("RayVideo", &v);
+    }
+}
+
 pub fn set_ray_quic(v: &str) {
     if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
         let _ = k.set_value("RayQuic", &v);
@@ -198,6 +228,30 @@ pub fn set_report_place(isp: &str, city: &str) {
     if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
         let _ = k.set_value("ReportIsp", &isp);
         let _ = k.set_value("ReportCity", &city);
+    }
+}
+
+pub fn warn_on_quit() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_none_or(|k| read(&k, "WarnOnQuit", true))
+}
+
+pub fn set_warn_on_quit(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("WarnOnQuit", &(on as u32));
+    }
+}
+
+pub fn test_updates() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER)
+        .open_subkey(KEY)
+        .ok()
+        .and_then(|k| k.get_value::<u32, _>("TestUpdates").ok())
+        .map_or_else(|| super::selfupdate::is_test(env!("CARGO_PKG_VERSION")), |v| v != 0)
+}
+
+pub fn set_test_updates(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("TestUpdates", &(on as u32));
     }
 }
 

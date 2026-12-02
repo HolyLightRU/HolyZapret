@@ -41,6 +41,10 @@ pub fn set_working(v: bool) {
     WORKING.store(v, Ordering::Relaxed);
 }
 
+pub fn working() -> bool {
+    WORKING.load(Ordering::Relaxed)
+}
+
 pub fn claim() -> bool {
     !BUSY.swap(true, Ordering::Relaxed)
 }
@@ -183,7 +187,9 @@ pub fn clear_notice() {
 }
 
 pub fn exit() -> ! {
+    crate::core::spotcare::before_exit();
     crate::core::warpauto::on_exit();
+    crate::core::uninstall::before_exit();
     clear_notice();
     std::process::exit(0)
 }
@@ -480,7 +486,8 @@ pub fn create(rgba: Vec<u8>, w: u32, h: u32, paths: Option<Paths>) -> bool {
             show_window();
             wake();
         } else if e.id == quit_id {
-            if crate::core::lanproxy::control::running() || WORKING.load(Ordering::Relaxed) || busy() {
+            let protected = settings::warn_on_quit() && paths.as_ref().is_some_and(service::protecting);
+            if protected || crate::core::lanproxy::control::running() || WORKING.load(Ordering::Relaxed) || busy() {
                 QUIT.store(true, Ordering::Relaxed);
                 show_window();
                 wake();
