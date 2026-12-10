@@ -29,6 +29,7 @@ pub const REASM_WAIT: Duration = Duration::from_millis(300);
 pub const IDLE: Duration = Duration::from_secs(60);
 pub const MAX_FLOWS: usize = 4096;
 pub const SILENT: Duration = Duration::from_secs(4);
+pub const CLOSED_EARLY: Duration = Duration::from_secs(2);
 pub const MAX_MEMORY: usize = 4096;
 const FAIL_LOG: usize = 32;
 const FAIL_KEEP: Duration = Duration::from_secs(31 * 60);
@@ -138,6 +139,7 @@ pub struct Stats {
     pub rst_server: u64,
     pub rst_far: u64,
     pub rst_blind: u64,
+    pub closed_early: u64,
     pub by_tech: BTreeMap<&'static str, TechStats>,
 }
 
@@ -1013,6 +1015,13 @@ impl<A: Clone> Engine<A> {
         self.memory.get(host).map(|m| (list[m.idx % list.len()].name, *m))
     }
 
+    fn closed_by_app(&mut self, key: &Key, now: Instant) {
+        let quick = self.pending.get(key).is_some_and(|p| !p.bg && now.saturating_duration_since(p.since) < CLOSED_EARLY);
+        if quick && self.pending.remove(key).is_some() {
+            self.stats.closed_early += 1;
+        }
+    }
+
     fn settle(&mut self, p: Pending, outcome: Outcome) {
         if p.tech == PROBE {
             self.set_outcome(p.id, outcome, 0);
@@ -1359,6 +1368,9 @@ impl<A: Clone> Engine<A> {
                     self.settle(p, Outcome::Answered);
                 }
             }
+        }
+        if t.has(RST) || t.has(FIN) {
+            self.closed_by_app(&key, now);
         }
         if t.has(FIN) && !t.has(RST) && self.flows.get(&key).is_some_and(|f| matches!(f.stage, Stage::Done) && f.watch.is_some()) {
             if let Some(f) = self.flows.get_mut(&key) {

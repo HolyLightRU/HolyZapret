@@ -71,7 +71,7 @@ fn forwarding(idx: u32) -> Option<bool> {
 
 fn enable_forwarding(idx: u32) -> Result<(), String> {
     use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new("netsh")
+    let out = std::process::Command::new(crate::sys::system_tool("netsh"))
         .args(["interface", "ipv4", "set", "interface", &idx.to_string(), "forwarding=enabled", "store=active"])
         .creation_flags(0x0800_0000)
         .output()

@@ -168,7 +168,7 @@ pub fn download(url: &str) -> Run {
     let dead = Run { step: Step::Dead, code: 0, exit: -1, ms: 0 };
     let range = format!("0-{}", WANT - 1);
     let start = Instant::now();
-    let child = Command::new("curl.exe")
+    let child = Command::new(crate::core::system_tool("curl.exe"))
         .args(["-s", "-N", "-i", "-L", "-A", "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "-m", "20", "--range", &range, url])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

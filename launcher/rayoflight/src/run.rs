@@ -163,9 +163,52 @@ pub fn stamp_of(text: &str) -> Option<String> {
     t.iter().position(|l| l == "--stamp").and_then(|i| t.get(i + 1).cloned())
 }
 
+pub fn cli_bin(args: &[String]) -> Option<PathBuf> {
+    args.iter().enumerate().find_map(|(i, a)| match a.split_once('=') {
+        Some(("--bin", v)) => Some(PathBuf::from(v)),
+        _ if a == "--bin" => args.get(i + 1).map(PathBuf::from),
+        _ => None,
+    })
+}
+
+static PINNED_BIN: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+fn own_bin() -> PathBuf {
+    PINNED_BIN
+        .get()
+        .cloned()
+        .or_else(|| std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)))
+        .unwrap_or_default()
+}
+
+fn same_dir(a: &Path, b: &Path) -> bool {
+    let norm = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+    norm(a) == norm(b)
+}
+
+pub fn pin_config(mut args: Args, path: &Path, bin: PathBuf) -> Result<Args, String> {
+    args.bin = bin;
+    let dir = path.parent().unwrap_or(Path::new(""));
+    for p in [&args.log, &args.live, &args.memory, &args.autolist].into_iter().flatten() {
+        if !p.parent().is_some_and(|d| same_dir(d, dir)) {
+            return Err(format!("файл {} не в папке настроек {}", p.display(), dir.display()));
+        }
+    }
+    Ok(args)
+}
+
+fn config_args(text: &str, path: &Path) -> Result<Args, String> {
+    let bin = own_bin();
+    let mut tokens = config_tokens(text);
+    if !tokens.iter().any(|t| t == "--bin" || t.starts_with("--bin=")) {
+        tokens.splice(0..0, ["--bin".to_string(), bin.display().to_string()]);
+    }
+    parse_args(tokens).and_then(|a| pin_config(a, path, bin))
+}
+
 pub fn read_config(path: &Path) -> Result<(Args, String), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("не прочитан файл настроек {}: {e}", path.display()))?;
-    let args = parse_args(config_tokens(&text)).map_err(|e| format!("файл настроек {}: {e}", path.display()))?;
+    let args = config_args(&text, path).map_err(|e| format!("файл настроек {}: {e}", path.display()))?;
     Ok((args, text))
 }
 
@@ -174,7 +217,7 @@ pub type Loaded = (Args, String);
 fn changed_config(config: Option<&(PathBuf, String)>, bad: &mut Option<String>, log: &Log) -> Option<Loaded> {
     let (path, text) = config?;
     let fresh = std::fs::read_to_string(path).ok().filter(|t| t != text && Some(t) != bad.as_ref())?;
-    match parse_args(config_tokens(&fresh)) {
+    match config_args(&fresh, path) {
         Ok(a) => Some((a, fresh)),
         Err(e) => {
             log.line(&format!("новые настройки не приняты, работаю на прежних: {e}"));
@@ -332,6 +375,9 @@ pub fn stats_line(s: &Stats, flows: usize) -> String {
     }
     if s.name_late > 0 {
         l.push_str(&format!(", имя сайта не в первом пакете {} (разрезано по имени {})", s.name_late, s.name_cut));
+    }
+    if s.closed_early > 0 {
+        l.push_str(&format!(", программа сама закрыла до ответа сервера {}", s.closed_early));
     }
     if s.answered + s.reset + s.silent + s.frozen > 0 {
         l.push_str(&format!("; итоги: ответ {}, сброс {}, тишина {}", s.answered, s.reset, s.silent));
@@ -571,14 +617,33 @@ pub(crate) fn deliver(h: &Handle, log: &Log, out: Vec<(Vec<u8>, Address)>) {
     }
 }
 
-static CURRENT: Mutex<Vec<Shutter>> = Mutex::new(Vec::new());
+static CURRENT: Mutex<Vec<(u64, Shutter)>> = Mutex::new(Vec::new());
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn shut_current() {
     if let Ok(v) = CURRENT.lock() {
-        for s in v.iter() {
+        for (_, s) in v.iter() {
             s.shutdown();
         }
     }
+}
+
+fn shut_own(generation: u64) {
+    if let Ok(v) = CURRENT.lock() {
+        for (_, s) in v.iter().filter(|(g, _)| *g == generation) {
+            s.shutdown();
+        }
+    }
+}
+
+fn register(generation: u64, shutters: impl IntoIterator<Item = Shutter>) {
+    if let Ok(mut v) = CURRENT.lock() {
+        v.extend(shutters.into_iter().map(|s| (generation, s)));
+    }
+}
+
+fn is_latest(generation: u64) -> bool {
+    GENERATION.load(Ordering::SeqCst) == generation
 }
 
 fn prepare_lists(args: &Args, log: &Log) -> Result<Lists, String> {
@@ -617,7 +682,10 @@ pub fn run(args: Args) -> Result<(), String> {
     run_with(args, None)
 }
 
-pub fn run_config(path: PathBuf) -> Result<(), String> {
+pub fn run_config(path: PathBuf, bin: Option<PathBuf>) -> Result<(), String> {
+    if let Some(b) = bin {
+        let _ = PINNED_BIN.set(b);
+    }
     let (args, text) = read_config(&path)?;
     run_with(args, Some((path, text)))
 }
@@ -905,6 +973,7 @@ fn guarded(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
 
 #[allow(clippy::too_many_arguments)]
 fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>, lists: Lists, log: &Arc<Log>, follow: Option<&str>, test: Option<(u64, vtest::Run)>, ended: Arc<AtomicBool>, pulse: Arc<Pulse>) -> Result<(), String> {
+    let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
     let track_apps = !lists.apps.is_empty() || args.verbose || args.live.is_some();
     let main_filter = filter_for(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp);
     {
@@ -935,13 +1004,8 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     };
     if let Ok(mut v) = CURRENT.lock() {
         v.clear();
-        if let Some(s) = &sockets {
-            v.push(s.shutter());
-        }
-        if let Some(i) = &inbound {
-            v.push(i.shutter());
-        }
     }
+    register(generation, sockets.iter().map(|s| s.shutter()).chain(inbound.iter().map(|i| i.shutter())));
     if sys::stopping() {
         shut_current();
     }
@@ -975,9 +1039,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     let gateway = if args.forward {
         match crate::gateway::start(args, lib, cfg.clone(), quic.clone(), &ended, log) {
             Ok(g) => {
-                if let Ok(mut v) = CURRENT.lock() {
-                    v.extend(g.shutters());
-                }
+                register(generation, g.shutters());
                 if sys::stopping() {
                     shut_current();
                 }
@@ -1127,9 +1189,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     let counter = test.as_ref().and_then(|_| match lib.open(vtest::FILTER, windivert::LAYER_NETWORK, args.priority, windivert::FLAG_SNIFF | windivert::FLAG_RECV_ONLY) {
         Ok(c) => {
             let c = Arc::new(c);
-            if let Ok(mut v) = CURRENT.lock() {
-                v.push(c.shutter());
-            }
+            register(generation, [c.shutter()]);
             let counter = Arc::new(vtest::Counter::new(Instant::now()));
             let thread = vtest::count(c, tries.clone(), counter.clone(), ws.clone());
             Some((counter, thread))
@@ -1148,14 +1208,12 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
             Ok(h) => Arc::new(h),
             Err(e) => {
                 ended.store(true, Ordering::SeqCst);
-                shut_current();
+                shut_own(generation);
                 return Err(e);
             }
         }
     };
-    if let Ok(mut v) = CURRENT.lock() {
-        v.push(h.shutter());
-    }
+    register(generation, [h.shutter()]);
     if sys::stopping() || ended.load(Ordering::SeqCst) {
         shut_current();
     }
@@ -1442,11 +1500,12 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         asked = Instant::now();
     }
     ended.store(true, Ordering::SeqCst);
-    shut_current();
+    shut_own(generation);
     if let Some(t) = ws_thread {
         let _ = t.join();
     }
-    if let (Some(w), Some(p)) = (&ws, video_file.as_deref()) {
+    let latest = is_latest(generation);
+    if let (Some(w), Some(p)) = (&ws, video_file.as_deref().filter(|_| latest)) {
         let text = w.text();
         if !text.is_empty() {
             write_live(p, &text);
@@ -1502,11 +1561,11 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         for l in meter.lock().map(|mut m| m.take_lines()).unwrap_or_default() {
             log.line(&l);
         }
-        if let Some(p) = args.live.as_deref() {
+        if let Some(p) = args.live.as_deref().filter(|_| latest) {
             let json = live_json(&e.stats, e.flows(), &crate::gateway::merge(&e.recent, extra), false, e.mode().name(), gateway.is_some());
             write_live(p, &crate::activity::with_extra(&json, &qwatch.as_ref().map(|w| w.json()).unwrap_or_default()));
         }
-        if let Some(p) = memory_out.as_deref() {
+        if let Some(p) = memory_out.as_deref().filter(|_| latest) {
             let text = e.memory_text();
             if !text.is_empty() {
                 write_live(p, &text);
@@ -1514,9 +1573,9 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         }
     }
     if let Ok(mut v) = CURRENT.lock() {
-        v.clear();
+        v.retain(|(g, _)| *g != generation);
     }
-    log.line("перехват выключен");
+    log.line(if latest { "перехват выключен" } else { "брошенный сторожем перехват закончился, новый не трогаю" });
     Ok(())
 }
 
@@ -1569,6 +1628,21 @@ mod tests {
         assert_eq!(config_path(&cmd), Some(PathBuf::from("C:\\data\\rayoflight-config.txt")));
         assert_eq!(config_path(&["--config=x.txt".to_string()]), Some(PathBuf::from("x.txt")));
         assert_eq!(config_path(&["--bin".to_string()]), None);
+    }
+
+    #[test]
+    fn service_config_cannot_choose_bin_or_write_outside_its_folder() {
+        let dir = PathBuf::from(r"C:\Users\u\AppData\Local\HolyZapret");
+        let cfg = dir.join("rayoflight-config.txt");
+        let ok = |log: &str| parse_args(s(&["--bin", r"C:\evil", "--lists", r"C:\hz\exp-list", "--log", log, "--memory", &dir.join("m.tsv").display().to_string()])).unwrap();
+        let a = pin_config(ok(&dir.join("rayoflight.log").display().to_string()), &cfg, PathBuf::from(r"C:\hz\bin")).unwrap();
+        assert_eq!(a.bin, PathBuf::from(r"C:\hz\bin"), "папку bin задаёт только команда службы");
+        let upper = dir.to_string_lossy().to_uppercase();
+        assert!(pin_config(ok(&format!("{upper}\\rayoflight.log")), &cfg, PathBuf::from("b")).is_ok(), "регистр букв не важен");
+        assert!(pin_config(ok(r"C:\Windows\System32\drivers\etc\hosts"), &cfg, PathBuf::from("b")).is_err());
+        assert!(pin_config(ok(&dir.join("sub").join("x.log").display().to_string()), &cfg, PathBuf::from("b")).is_err());
+        assert_eq!(cli_bin(&s(&["--service", "--bin", r"C:\hz\bin", "--config", "x"])), Some(PathBuf::from(r"C:\hz\bin")));
+        assert_eq!(cli_bin(&s(&["--service", "--config", "x"])), None);
     }
 
     #[test]

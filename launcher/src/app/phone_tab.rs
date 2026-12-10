@@ -396,7 +396,8 @@ impl App {
         let mut spot_toggle = None;
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
             ui.spacing_mut().item_spacing.x = 12.0;
-            ui.columns(3, |c| {
+            let has_spot = !crate::window::legacy();
+            ui.columns(if has_spot { 3 } else { 2 }, |c| {
                 for col in c.iter_mut() {
                     col.spacing_mut().item_spacing.x = 10.0;
                 }
@@ -435,8 +436,10 @@ impl App {
                 ) {
                     gw_toggle = Some(v);
                 }
-                if let Some(v) = self.spot_tile(&mut c[2], &spot) {
-                    spot_toggle = Some(v);
+                if has_spot {
+                    if let Some(v) = self.spot_tile(&mut c[2], &spot) {
+                        spot_toggle = Some(v);
+                    }
                 }
             });
             ui.spacing_mut().item_spacing.x = 10.0;
@@ -583,7 +586,11 @@ impl App {
             let a = addr.clone().unwrap_or_else(|| "адрес_компьютера:порт".into());
             theme::card(ui, |ui| {
                 ui.label(RichText::new("Как подключить").font(theme::semibold(15.0)).strong());
-                ui.add(egui::Label::new(muted("Проще всего включить хот-спот и подключить устройство к нему. Для остальных способов устройство должно быть в той же сети, что и компьютер")).wrap());
+                ui.add(egui::Label::new(muted(if crate::window::legacy() {
+                    "Устройство должно быть в той же сети, что и компьютер"
+                } else {
+                    "Проще всего включить хот-спот и подключить устройство к нему. Для остальных способов устройство должно быть в той же сети, что и компьютер"
+                })).wrap());
                 ui.add_space(2.0);
                 theme::fold_row(ui, true, "Телефон через приложение v2rayNG — рекомендуем", &mut self.phone.help[0]);
                 if self.phone.help[0] {

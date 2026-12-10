@@ -2732,6 +2732,36 @@ fn client_end(tpl: &[u8], port: u16, seq: u32, received: u32) -> Vec<u8> {
 }
 
 #[test]
+fn app_closing_before_the_answer_is_not_a_failure() {
+    let tpl = template(true);
+    let site = "discord.com";
+    let mut e = engine("discord.com", "").with_mode(Mode::parse("adaptive").unwrap());
+    e.track = true;
+    let t0 = Instant::now();
+    let h = hello(site, 0);
+    let mem = |e: &Engine<u8>| e.memory_of(site).map(|(t, m)| (t, m.ok, m.fails));
+    let open = |e: &mut Engine<u8>, port: u16, at: Instant| {
+        e.handle(&with_port(&syn(&tpl), port), 0, at);
+        e.observe(&with_port_in(&syn_ack(&tpl, 52), port), at);
+        e.handle(&with_port(&seg(&tpl, 1000, 1, &h), port), 0, at);
+    };
+    for (i, port) in [50200u16, 50201, 50202].into_iter().enumerate() {
+        let at = t0 + Duration::from_secs(i as u64 * 10);
+        open(&mut e, port, at);
+        e.handle(&client_end(&tpl, port, 1000 + h.len() as u32, 0), 0, at + Duration::from_millis(300));
+        let _ = e.expire(at + Duration::from_secs(6));
+    }
+    assert_eq!((e.stats.silent, e.stats.closed_early), (0, 3), "браузер сам закрыл лишнее соединение");
+    assert!(mem(&e).is_none_or(|m| m.0 == "general" && m.2 == 0), "приём не меняется: {:?}", mem(&e));
+
+    let at = t0 + Duration::from_secs(40);
+    open(&mut e, 50203, at);
+    e.handle(&client_end(&tpl, 50203, 1000 + h.len() as u32, 0), 0, at + Duration::from_secs(3));
+    let _ = e.expire(at + Duration::from_secs(6));
+    assert_eq!((e.stats.silent, e.stats.closed_early), (1, 3), "долгое ожидание и закрытие — по-прежнему тишина");
+}
+
+#[test]
 fn handshake_without_bypass_counts_only_when_data_flows() {
     let tpl = template(true);
     let site = "cf-hls-media.sndcdn.com";

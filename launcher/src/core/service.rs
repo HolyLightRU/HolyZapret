@@ -305,7 +305,7 @@ fn sc_args(verb: &str, command: &str) -> String {
 }
 
 fn sc_raw(raw: &str) -> std::io::Result<std::process::Output> {
-    Command::new("sc").raw_arg(raw).creation_flags(CREATE_NO_WINDOW).output()
+    Command::new(crate::core::system_tool("sc")).raw_arg(raw).creation_flags(CREATE_NO_WINDOW).output()
 }
 
 fn remove_quiet() {

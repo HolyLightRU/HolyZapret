@@ -297,7 +297,7 @@ pub fn advise(baseline: &Trial, strategy: Option<&Trial>, techniques: &[Trial]) 
 fn measure_ray(paths: &Paths, experiment: &str, targets: &[Target], gf: &GameFilter, cancel: &AtomicBool) -> Vec<Check> {
     let Some(exe) = super::ray::exe(paths) else { return vec![Check::failed(); targets.len()] };
     let log = format!("rule-{experiment}");
-    let live = std::env::temp_dir().join("holyzapret-picker").join(format!("{log}.json"));
+    let live = picker::log_path(&log).with_extension("json");
     let args = super::ray::cli_args(paths, experiment, &live, gf);
     let mut child = match picker::start_raw(&exe, &paths.bin(), &args, &log) {
         Ok(c) => c,

@@ -369,8 +369,10 @@ fn serve<A: Clone + Send + 'static>(shared: Arc<Shared>, engine: Arc<Mutex<Engin
 
 fn netsh(args: &[&str]) {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("netsh").args(args).creation_flags(0x0800_0000).output();
+    let _ = std::process::Command::new(crate::sys::system_tool("netsh")).args(args).creation_flags(0x0800_0000).output();
 }
+
+static RULE_OWNER: Mutex<u64> = Mutex::new(0);
 
 fn firewall(on: bool) {
     let exe = std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default();
@@ -380,11 +382,28 @@ fn firewall(on: bool) {
     }
 }
 
+fn take_rule() -> u64 {
+    let mut owner = RULE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    *owner += 1;
+    firewall(true);
+    *owner
+}
+
+fn drop_rule(mine: u64) {
+    let owner = RULE_OWNER.lock().unwrap_or_else(|e| e.into_inner());
+    if *owner == mine {
+        firewall(false);
+    }
+}
+
+const ACCEPT_IDLE: Duration = Duration::from_millis(50);
+
 pub fn start<A: Clone + Send + 'static>(lib: Lib, priority: i16, shared: Arc<Shared>, engine: Arc<Mutex<Engine<A>>>, ended: Arc<AtomicBool>, log: Arc<Log>) -> Result<(), String> {
     let listener = crate::ports::tcp(Ipv4Addr::UNSPECIFIED).map_err(|e| format!("WARP: не открылся порт для перенаправления: {e}"))?;
     let listen = listener.local_addr().map_err(|e| e.to_string())?.port();
+    listener.set_nonblocking(true).map_err(|e| format!("WARP: {e}"))?;
     shared.listen.store(listen, Ordering::Relaxed);
-    firewall(true);
+    let rule = take_rule();
     log.line(&format!("WARP: последний шаг самоподстройки, прокси 127.0.0.1:{}, перенаправление на порт {listen}", shared.proxy));
     {
         let (shared, ended) = (shared.clone(), ended.clone());
@@ -404,14 +423,27 @@ pub fn start<A: Clone + Send + 'static>(lib: Lib, priority: i16, shared: Arc<Sha
                     std::thread::sleep(Duration::from_millis(200));
                 }
             }
-            firewall(false);
+            drop_rule(rule);
         });
     }
     {
-        let (shared, engine, log) = (shared.clone(), engine.clone(), log.clone());
+        let (shared, engine, log, ended) = (shared.clone(), engine.clone(), log.clone(), ended.clone());
         std::thread::spawn(move || {
-            for app in listener.incoming() {
-                let Ok(app) = app else { continue };
+            while !ended.load(Ordering::SeqCst) {
+                let app = match listener.accept() {
+                    Ok((app, _)) => app,
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(ACCEPT_IDLE);
+                        continue;
+                    }
+                    Err(_) => {
+                        std::thread::sleep(ACCEPT_IDLE);
+                        continue;
+                    }
+                };
+                if app.set_nonblocking(false).is_err() {
+                    continue;
+                }
                 let Ok(peer) = app.peer_addr() else { continue };
                 let Some((ip, port)) = shared.conn(peer.port()).filter(|(ip, _)| *ip == peer.ip()) else {
                     drop(app);

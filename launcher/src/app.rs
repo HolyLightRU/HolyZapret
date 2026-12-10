@@ -417,6 +417,7 @@ fn service_upkeep(p: &Paths, tx: &Sender<Msg>, migrated: Option<String>) {
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, icon: Option<egui::IconData>) -> Self {
+        startup_notes(cc);
         theme::apply(&cc.egui_ctx);
         tray::set_ctx(&cc.egui_ctx);
         let (tx, rx) = channel();
@@ -1504,29 +1505,80 @@ fn resize_edges(ctx: &egui::Context) {
     }
 }
 
+fn startup_notes(cc: &eframe::CreationContext<'_>) {
+    if !window::legacy() {
+        return;
+    }
+    window::note(&format!("HolyZapret {}, сборка Windows {}, простой вид окна", env!("CARGO_PKG_VERSION"), crate::core::picker::windows_build()));
+    window::note(&format!("масштаб {:.2}", cc.egui_ctx.pixels_per_point()));
+    match cc.gl.as_ref() {
+        Some(gl) => {
+            use eframe::glow::HasContext;
+            let (version, renderer, vendor, glsl) = unsafe {
+                (
+                    gl.get_parameter_string(eframe::glow::VERSION),
+                    gl.get_parameter_string(eframe::glow::RENDERER),
+                    gl.get_parameter_string(eframe::glow::VENDOR),
+                    gl.get_parameter_string(eframe::glow::SHADING_LANGUAGE_VERSION),
+                )
+            };
+            window::note(&format!("OpenGL {version}; {renderer}; {vendor}; GLSL {glsl}"));
+            match crate::glass::probe(gl) {
+                Ok(()) => window::note("шейдер стекла собирается (в простом виде не используется)"),
+                Err(e) => window::note(&format!("шейдер стекла не собрался: {}", e.trim())),
+            }
+        }
+        None => window::note("OpenGL недоступен"),
+    }
+}
+
+fn note_input(ctx: &egui::Context) {
+    if !window::legacy() {
+        return;
+    }
+    static FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    static CLICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let frame = FRAMES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if frame == 0 {
+        let size = ctx.content_rect().size();
+        window::note(&format!("первый кадр, окно {:.0}×{:.0}", size.x, size.y));
+    }
+    let presses: Vec<egui::Pos2> = ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(*pos),
+                _ => None,
+            })
+            .collect()
+    });
+    for pos in presses {
+        if CLICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 10 {
+            window::note(&format!("нажатие мыши в {:.0}, {:.0}", pos.x, pos.y));
+        }
+    }
+}
+
 impl eframe::App for App {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         tray::clear_notice();
     }
 
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        if window::legacy() {
+            return [0.035, 0.03, 0.055, 1.0];
+        }
         [0.0, 0.0, 0.0, 0.0]
     }
 
-    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
-        let ctx = ui.ctx().clone();
-        self.setup_window(frame);
-        self.poll(&ctx);
-        self.problem_poll(&ctx);
-        self.video_poll(&ctx);
-        self.fly_update(&ctx);
-        self.reinstall_if_waiting(&ctx);
-        if tray::take_phone() && self.paths.is_some() {
-            self.tab = Tab::Phone;
-        }
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.problem_poll(ctx);
+        self.video_poll(ctx);
+        self.reinstall_if_waiting(ctx);
         tray::set_working(self.working() || self.video_busy() || self.removal.active());
         if tray::take_quit() {
-            self.quit(&ctx);
+            self.quit(ctx);
         }
         if self.quit_later {
             if !self.working() {
@@ -1537,12 +1589,23 @@ impl eframe::App for App {
         let tray_events = tray::take_events();
         if !tray_events.is_empty() {
             for (ok, text) in tray_events {
-                self.toast(&ctx, if ok { Lvl::Ok } else { Lvl::Err }, text);
+                self.toast(ctx, if ok { Lvl::Ok } else { Lvl::Err }, text);
             }
-            self.refresh(&ctx);
+            self.refresh(ctx);
         }
         if tray::busy() {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
+        }
+        self.ui_busy.store(self.busy || self.picker.running || self.update.running || self.removal.active() || self.leave.is_some(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        note_input(&ctx);
+        self.setup_window(frame);
+        self.fly_update(&ctx);
+        if tray::take_phone() && self.paths.is_some() {
+            self.tab = Tab::Phone;
         }
         let now = ctx.input(|i| i.time);
         let dt = (now - self.flow_last).clamp(0.0, 0.1);

@@ -35,6 +35,7 @@ fn acrylic_window() -> bool {
 
 const RUBIK: &[u8] = include_bytes!("../assets/fonts/Rubik-Regular.ttf");
 const RUBIK_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Rubik-SemiBold.ttf");
+const FLUENT_ICONS: &[u8] = include_bytes!("../assets/fonts/FluentIcons-HolyZapret.ttf");
 
 fn load_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::default();
@@ -72,14 +73,14 @@ fn load_fonts(ctx: &egui::Context) {
     let icons = FontFamily::Name("icons".into());
     let icon_file = ["SegoeIcons.ttf", "segmdl2.ttf"]
         .iter()
+        .filter(|_| !crate::window::legacy())
         .find_map(|f| std::fs::read(std::path::Path::new(&windir).join("Fonts").join(f)).ok());
-    if let Some(bytes) = icon_file {
-        fonts.font_data.insert("icons".into(), Arc::new(FontData::from_owned(bytes)));
-        fonts.families.insert(icons, vec!["icons".into()]);
-    } else {
-        let fallback = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
-        fonts.families.insert(icons, fallback);
-    }
+    let icon_data = match icon_file {
+        Some(bytes) => FontData::from_owned(bytes),
+        None => FontData::from_static(FLUENT_ICONS),
+    };
+    fonts.font_data.insert("icons".into(), Arc::new(icon_data));
+    fonts.families.insert(icons, vec!["icons".into()]);
     ctx.set_fonts(fonts);
 }
 

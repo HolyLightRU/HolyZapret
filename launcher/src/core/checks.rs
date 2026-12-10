@@ -225,7 +225,7 @@ pub fn check_one(site: &Site) -> SiteResult {
     if site.url.starts_with("https://") && !super::picker::tls13_supported() {
         return probe_site(site);
     }
-    let out = Command::new("curl.exe")
+    let out = Command::new(crate::core::system_tool("curl.exe"))
         .args(["-s", "-o", "NUL", "-L", "-m", "6", "-A", UA, "-w", "%{http_code} %{time_total}", &site.url])
         .creation_flags(CREATE_NO_WINDOW)
         .output();

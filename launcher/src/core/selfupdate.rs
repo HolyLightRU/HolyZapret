@@ -418,8 +418,21 @@ fn install_zip(paths: &Paths, bytes: &[u8], version: &str) -> anyhow::Result<Sum
 
 const LEGACY_DIRS: [&str; 2] = ["additional", "experimental"];
 const RETIRED: [&str; 3] = ["auto_update.bat", "general.bat", "MAX.bat"];
-const RETIRED_PATHS: [&str; 11] = [
+const RETIRED_PATHS: [&str; 23] = [
     "bin/cygwin1.dll",
+    "lists/list-discord.txt",
+    "lists/zapret-hosts.txt",
+    "lists/zapret-hosts-auto.txt",
+    "lists/ipset-amazonaws.txt",
+    "lists/ipset-cloudflare.txt",
+    "lists/ipset-discord.txt",
+    "lists/ipset-warframe.txt",
+    "lists/cidr_manager.py",
+    "lists/list-general.txt",
+    "lists/list-google.txt",
+    "lists/list-exclude.txt",
+    "lists/ipset-exclude.txt",
+
     "utils/optimal_strategies.txt",
     "utils/test zapret.ps1",
     "bin/4pda.bin",
@@ -533,9 +546,8 @@ pub fn is_source(root: &Path) -> bool {
 }
 
 pub fn with_unpacked<T>(bytes: &[u8], job: impl FnOnce(&Path) -> anyhow::Result<T>) -> anyhow::Result<T> {
-    let dir = std::env::temp_dir().join(format!("holyzapret-check-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    let r = fs::create_dir_all(&dir).map_err(anyhow::Error::from).and_then(|_| extract(bytes, &dir)).and_then(|_| release_root(&dir)).and_then(|root| job(&root));
+    let dir = super::fresh_temp("holyzapret-check")?;
+    let r = extract(bytes, &dir).and_then(|_| release_root(&dir)).and_then(|root| job(&root));
     let _ = fs::remove_dir_all(&dir);
     r
 }

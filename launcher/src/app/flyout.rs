@@ -387,7 +387,7 @@ impl App {
         let builder = egui::ViewportBuilder::default()
             .with_title(POP_TITLE)
             .with_decorations(false)
-            .with_transparent(true)
+            .with_transparent(!crate::window::legacy())
             .with_resizable(false)
             .with_taskbar(false)
             .with_always_on_top()

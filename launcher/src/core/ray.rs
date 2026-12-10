@@ -568,7 +568,7 @@ pub fn config_path(paths: &Paths) -> PathBuf {
 
 pub fn command(paths: &Paths) -> Option<String> {
     let exe = exe(paths)?;
-    Some(format!("\"{}\" --service --config \"{}\"", exe.display(), config_path(paths).display()))
+    Some(format!("\"{}\" --service --bin \"{}\" --config \"{}\"", exe.display(), paths.bin().display(), config_path(paths).display()))
 }
 
 pub fn split_args(s: &str) -> Vec<String> {

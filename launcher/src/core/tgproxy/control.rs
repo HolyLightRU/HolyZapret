@@ -263,7 +263,7 @@ fn shell_open(target: &OsStr) {
     let mut arg = OsString::from("\"");
     arg.push(target);
     arg.push("\"");
-    let _ = std::process::Command::new("explorer.exe").raw_arg(arg).spawn();
+    let _ = std::process::Command::new(crate::core::system_tool("explorer.exe")).raw_arg(arg).spawn();
 }
 
 fn forward(exe: &Path, link: &str) -> bool {

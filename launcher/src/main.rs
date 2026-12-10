@@ -29,7 +29,7 @@ fn main() -> eframe::Result {
         .with_inner_size([940.0, 640.0])
         .with_min_inner_size([780.0, 520.0])
         .with_title(format!("HolyZapret v{}", env!("CARGO_PKG_VERSION")))
-        .with_transparent(true)
+        .with_transparent(!window::legacy())
         .with_decorations(false)
         .with_visible(!std::env::args().any(|a| a == core::autostart::TRAY_ARG));
     if let Some(i) = &icon {

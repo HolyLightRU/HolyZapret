@@ -4,15 +4,16 @@ fn main() {
     rayoflight::sys::utf8_console();
     let raw: Vec<String> = std::env::args().skip(1).collect();
     if let Some(path) = rayoflight::run::config_path(&raw) {
+        let bin = rayoflight::run::cli_bin(&raw);
         if raw.iter().any(|a| a == "--service") {
-            let r = rayoflight::svc::dispatch(move || if rayoflight::run::run_config(path).is_ok() { 0 } else { 1 });
+            let r = rayoflight::svc::dispatch(move || if rayoflight::run::run_config(path, bin).is_ok() { 0 } else { 1 });
             if let Err(e) = r {
                 eprintln!("RayOfLight: {e}");
                 std::process::exit(1);
             }
             return;
         }
-        if let Err(e) = rayoflight::run::run_config(path) {
+        if let Err(e) = rayoflight::run::run_config(path, bin) {
             eprintln!("RayOfLight: {e}");
             std::process::exit(1);
         }

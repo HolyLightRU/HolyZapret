@@ -57,8 +57,7 @@ static BROKEN: AtomicBool = AtomicBool::new(false);
 const UNIFORMS: [&str; 10] = ["u_tex", "u_copy", "u_center", "u_half", "u_radius", "u_ppp", "u_tint", "u_fx", "u_fx2", "u_warm"];
 
 const VERTEX: &str = r#"#version 140
-const vec2 Q[4] = vec2[4](vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(-1.0, 1.0), vec2(1.0, 1.0));
-void main() { gl_Position = vec4(Q[gl_VertexID], 0.0, 1.0); }
+void main() { gl_Position = vec4(float(gl_VertexID & 1) * 2.0 - 1.0, float(gl_VertexID >> 1) * 2.0 - 1.0, 0.0, 1.0); }
 "#;
 
 const FRAGMENT: &str = r#"#version 140
@@ -145,7 +144,17 @@ void main() {
 "#;
 
 pub fn ok() -> bool {
-    !BROKEN.load(Ordering::Relaxed)
+    !BROKEN.load(Ordering::Relaxed) && !crate::window::legacy()
+}
+
+pub fn probe(gl: &glow::Context) -> Result<(), String> {
+    unsafe {
+        let res = build(gl)?;
+        gl.delete_program(res.program);
+        gl.delete_vertex_array(res.vao);
+        gl.delete_texture(res.tex);
+        Ok(())
+    }
 }
 
 pub fn paint(painter: &egui::Painter, rect: Rect, look: Look) {

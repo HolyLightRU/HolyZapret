@@ -930,7 +930,7 @@ mod tests {
         let mut handle = start(18893).unwrap();
         let proxy = format!("{ip}:18893");
         let curl = |args: &[&str]| {
-            let out = std::process::Command::new("curl.exe").args(["-s", "-o", "NUL", "-m", "15", "-w", "%{http_code}"]).args(args).output().unwrap();
+            let out = std::process::Command::new(crate::core::system_tool("curl.exe")).args(["-s", "-o", "NUL", "-m", "15", "-w", "%{http_code}"]).args(args).output().unwrap();
             String::from_utf8_lossy(&out.stdout).to_string()
         };
         let http_proxy = format!("http://{proxy}");

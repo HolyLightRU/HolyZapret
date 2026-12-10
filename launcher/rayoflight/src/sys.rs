@@ -120,3 +120,11 @@ mod tests {
         assert!(l.is_some());
     }
 }
+
+pub fn system_tool(name: &str) -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap_or_else(|| "C:\\Windows".into()));
+    let file = if name.to_ascii_lowercase().ends_with(".exe") { name.to_string() } else { format!("{name}.exe") };
+    let sys = root.join("System32");
+    let places = [sys.join(&file), sys.join("WindowsPowerShell").join("v1.0").join(&file), root.join(&file)];
+    places.into_iter().find(|p| p.is_file()).unwrap_or_else(|| std::path::PathBuf::from(name))
+}

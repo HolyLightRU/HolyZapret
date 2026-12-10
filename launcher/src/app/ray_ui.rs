@@ -402,7 +402,7 @@ impl App {
             Some(Act::QuicBack) => self.quic_back(ctx),
             Some(Act::OpenLog) => {
                 if let Some(p) = &self.paths {
-                    let _ = std::process::Command::new("notepad.exe").arg(ray::log_path(p)).spawn();
+                    let _ = std::process::Command::new(crate::core::system_tool("notepad.exe")).arg(ray::log_path(p)).spawn();
                 }
             }
             None => {}

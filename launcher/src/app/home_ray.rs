@@ -182,6 +182,10 @@ fn tcp(i: &ray::LiveItem) -> bool {
     i.handled && i.technique.as_deref().is_some_and(|t| !t.starts_with("quic-"))
 }
 
+fn quic_answers(live: &ray::Live, host: &str) -> bool {
+    live.recent.iter().any(|i| i.host.as_deref() == Some(host) && i.technique.as_deref().is_some_and(|t| t.starts_with("quic-")) && i.outcome.as_deref() == Some("answered"))
+}
+
 pub fn sites(live: &ray::Live, adaptive: bool, total: usize) -> Vec<(String, Site)> {
     let mut order: Vec<&str> = Vec::new();
     for i in live.recent.iter().rev() {
@@ -209,6 +213,9 @@ pub fn sites(live: &ray::Live, adaptive: bool, total: usize) -> Vec<(String, Sit
             if tries.iter().any(|(t, a)| !a && *t != tech) {
                 out.push((h.to_string(), Site::Tuned(tech.to_string())));
             }
+            continue;
+        }
+        if quic_answers(live, h) {
             continue;
         }
         let from = tries.iter().rposition(|(_, a)| *a).map_or(0, |p| p + 1);
@@ -606,6 +613,21 @@ mod tests {
         assert_eq!((parsed.frozen, parsed.techniques[0].frozen), (2, 2));
         assert_eq!(ray::tech_result(&parsed.techniques[0]), "1 из 3");
         assert_eq!(ray::outcome_label("frozen"), "сервер оборвал загрузку");
+    }
+
+    #[test]
+    fn site_answering_by_quic_is_not_shown_as_failing() {
+        let live = ray::Live {
+            recent: vec![
+                item("www.youtube.com", "general", Some("silent")),
+                item("www.youtube.com", "sni-split", Some("silent")),
+                item("www.youtube.com", "quic-general", Some("answered")),
+                item("x.com", "general", Some("silent")),
+                item("x.com", "sni-split", Some("silent")),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(sites(&live, false, 2), vec![("x.com".into(), Site::Failing)]);
     }
 
     #[test]

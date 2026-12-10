@@ -91,7 +91,8 @@ pub fn set_exe(on: bool, exe: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let xml = task_xml(exe, &user());
-    let path = std::env::temp_dir().join("holyzapret-autostart.xml");
+    let dir = super::fresh_temp("holyzapret-autostart")?;
+    let path = dir.join("task.xml");
     let mut bytes = vec![0xFF, 0xFE];
     for u in xml.encode_utf16() {
         bytes.extend_from_slice(&u.to_le_bytes());
@@ -99,7 +100,7 @@ pub fn set_exe(on: bool, exe: &Path) -> anyhow::Result<()> {
     std::fs::write(&path, bytes)?;
     let p = path.display().to_string();
     let (ok, out) = run_hidden("schtasks", &["/Create", "/TN", TASK, "/XML", &p, "/F"]);
-    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(&dir);
     if !ok {
         anyhow::bail!("{}", out.trim());
     }

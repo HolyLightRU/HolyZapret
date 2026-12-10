@@ -655,7 +655,7 @@ fn curl_check(t: &Target) -> Check {
         CheckKind::Freeze | CheckKind::Quic => {}
     }
     args.push(&t.url);
-    let out = Command::new("curl.exe").args(&args).creation_flags(CREATE_NO_WINDOW).output();
+    let out = Command::new(crate::core::system_tool("curl.exe")).args(&args).creation_flags(CREATE_NO_WINDOW).output();
     match out {
         Ok(o) => judge(t.kind, o.status.code().unwrap_or(-1), &String::from_utf8_lossy(&o.stdout)),
         Err(_) => Check::failed(),
@@ -751,9 +751,27 @@ fn job() -> isize {
 
 static JOB: OnceLock<isize> = OnceLock::new();
 
+const WORK_TAG: &str = "holyzapret-picker";
+
+fn work_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        if let Ok(rd) = fs::read_dir(std::env::temp_dir()) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name == WORK_TAG || name.starts_with(&format!("{WORK_TAG}-")) {
+                    let _ = fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        super::fresh_temp(WORK_TAG).unwrap_or_else(|_| std::env::temp_dir().join(format!("{WORK_TAG}-{}", std::process::id())))
+    })
+    .clone()
+}
+
 pub fn log_path(name: &str) -> PathBuf {
     let safe: String = name.chars().map(|c| if c.is_alphanumeric() || c == '-' { c } else { '_' }).collect();
-    std::env::temp_dir().join("holyzapret-picker").join(format!("{safe}.log"))
+    work_dir().join(format!("{safe}.log"))
 }
 
 static COMPANION: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);

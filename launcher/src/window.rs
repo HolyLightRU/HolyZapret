@@ -60,7 +60,73 @@ fn glass(hwnd: isize, (r, g, b, a): (u8, u8, u8, u8)) -> bool {
     }
 }
 
+const FIRST_WIN10: u32 = 10240;
+
+pub fn legacy() -> bool {
+    static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *CACHE.get_or_init(|| {
+        let build = crate::core::picker::windows_build();
+        std::env::var("HZ_LEGACY").is_ok_and(|v| v == "1") || (build > 0 && build < FIRST_WIN10)
+    })
+}
+
+fn note_file() -> std::path::PathBuf {
+    std::env::var_os("LOCALAPPDATA").map(std::path::PathBuf::from).unwrap_or_else(std::env::temp_dir).join("HolyZapret").join("startup.txt")
+}
+
+pub fn note(line: &str) {
+    if !legacy() {
+        return;
+    }
+    use std::io::Write;
+    let path = note_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let fresh = !NOTED.swap(true, std::sync::atomic::Ordering::Relaxed);
+    let file = if fresh { std::fs::File::create(&path) } else { std::fs::OpenOptions::new().append(true).open(&path) };
+    if let Ok(mut f) = file {
+        if fresh {
+            let _ = f.write_all("\u{feff}".as_bytes());
+        }
+        let _ = writeln!(f, "{} {line}", crate::log::now_hms());
+    }
+}
+
+static NOTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn plain_window(hwnd: isize) {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::Graphics::Gdi::{CreateSolidBrush, InvalidateRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowLongPtrW, GetWindowRect, SetClassLongPtrW, GCLP_HBRBACKGROUND, GWL_EXSTYLE, GWL_STYLE};
+    unsafe {
+        let brush = CreateSolidBrush(0x000E_0809);
+        SetClassLongPtrW(hwnd as _, GCLP_HBRBACKGROUND, brush as isize);
+        InvalidateRect(hwnd as _, std::ptr::null(), 1);
+        let mut w: RECT = std::mem::zeroed();
+        let mut c: RECT = std::mem::zeroed();
+        GetWindowRect(hwnd as _, &mut w);
+        GetClientRect(hwnd as _, &mut c);
+        let style = GetWindowLongPtrW(hwnd as _, GWL_STYLE);
+        let ex = GetWindowLongPtrW(hwnd as _, GWL_EXSTYLE);
+        note(&format!(
+            "окно {}×{} в {},{}; внутренняя часть {}×{}; стиль {:#x}, доп. стиль {:#x}",
+            w.right - w.left,
+            w.bottom - w.top,
+            w.left,
+            w.top,
+            c.right - c.left,
+            c.bottom - c.top,
+            style,
+            ex
+        ));
+    }
+}
+
 pub fn popup_backdrop(hwnd: isize) {
+    if legacy() {
+        return;
+    }
     set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, CORNER_ROUND);
     if crate::core::picker::windows_build() >= ACRYLIC_SMOOTH_FROM {
@@ -70,6 +136,10 @@ pub fn popup_backdrop(hwnd: isize) {
 }
 
 pub fn apply_backdrop(frame: &impl raw_window_handle::HasWindowHandle, hwnd: isize) {
+    if legacy() {
+        plain_window(hwnd);
+        return;
+    }
     set_attr(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, 1);
     set_attr(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, CORNER_ROUND);
     let tint = Some((6, 6, 10, 215));

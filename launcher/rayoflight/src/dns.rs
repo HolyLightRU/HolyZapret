@@ -460,7 +460,7 @@ pub fn download(host: &str, want: usize, timeout: Duration) -> (usize, bool) {
 
 pub fn flush_cache() {
     use std::os::windows::process::CommandExt;
-    let _ = std::process::Command::new("ipconfig").arg("/flushdns").creation_flags(0x0800_0000).output();
+    let _ = std::process::Command::new(crate::sys::system_tool("ipconfig")).arg("/flushdns").creation_flags(0x0800_0000).output();
 }
 
 pub fn frozen_in(msg: &[u8], avoid: &[IpAddr]) -> bool {
