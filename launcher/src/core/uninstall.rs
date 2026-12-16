@@ -79,6 +79,8 @@ pub fn run(paths: &Paths, choice: Choice, stage: impl Fn(&str)) -> Result<Done, 
     stage("Выключаю защиту");
     super::lanproxy::control::shutdown();
     super::tgproxy::control::stop();
+    super::remote::stop();
+    super::remote::remove_rule();
     let mut foreign = None;
     for name in [service::SERVICE, super::ray::SERVICE] {
         match service::drop_ours(name, root) {

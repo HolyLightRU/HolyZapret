@@ -10,6 +10,7 @@ mod picker_tab;
 mod problem_ui;
 mod video_ui;
 mod ray_ui;
+mod remote_ui;
 mod removal_ui;
 mod rules_ui;
 mod share_ui;
@@ -364,6 +365,7 @@ pub struct App {
     update: update_ui::UpdateUi,
     phone: phone_tab::PhoneState,
     spot: spot_ui::SpotState,
+    remote: remote_ui::RemoteState,
     window_ready: bool,
     tray: bool,
     tx: Sender<Msg>,
@@ -373,6 +375,14 @@ pub struct App {
 fn service_upkeep(p: &Paths, tx: &Sender<Msg>, migrated: Option<String>) {
     use crate::core::service::{self as svc, Owner};
     crate::core::update::drop_leftovers(p);
+    match svc::recover_held(p) {
+        Some(Ok(t)) => send(tx, Lvl::Ok, t),
+        Some(Err(t)) => send(tx, Lvl::Err, t),
+        None => {}
+    }
+    if crate::core::hosts::drop_retired() {
+        send(tx, Lvl::Info, "Из файла hosts убрана старая строка для api.github.com: из-за неё не проверялись обновления");
+    }
     let legacy = svc::legacy_installed();
     let st = svc::status(p);
     if st.service == ServiceState::NotInstalled {
@@ -512,6 +522,7 @@ impl App {
             update: Default::default(),
             phone: Default::default(),
             spot: Default::default(),
+            remote: Default::default(),
             window_ready: false,
             tray,
             tx,
@@ -549,6 +560,11 @@ impl App {
         match crate::core::lanproxy::control::autostart() {
             Some(Ok(m)) => app.log.push(Entry::new(Lvl::Ok, m)),
             Some(Err(e)) => app.log.push(Entry::new(Lvl::Err, format!("Раздача на телефон не запустилась: {e}"))),
+            None => {}
+        }
+        match crate::core::remote::autostart() {
+            Some(Ok(m)) => app.log.push(Entry::new(Lvl::Ok, m)),
+            Some(Err(e)) => app.log.push(Entry::new(Lvl::Err, format!("Доступ из интернета не включился: {e}"))),
             None => {}
         }
         match crate::core::tgproxy::control::autostart() {

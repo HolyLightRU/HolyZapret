@@ -155,10 +155,7 @@ pub struct Paused {
 pub fn pause_ours(paths: &Paths) -> Option<Paused> {
     let st = status(paths);
     let strategy = st.active_strategy()?.to_string();
-    let running = st.service == ServiceState::Running;
-    if running {
-        run_hidden("net", &["stop", SERVICE]);
-    }
+    let running = hold("обновление или сброс настроек");
     Some(Paused { strategy, running })
 }
 
@@ -250,6 +247,7 @@ pub fn install(paths: &Paths, s: &Strategy) -> anyhow::Result<String> {
             "/t", "REG_SZ", "/d", &s.id, "/f",
         ],
     );
+    release();
     super::settings::set_last_strategy(&s.id);
     Ok(format!("Служба установлена: {}", super::ray::install_label(s)))
 }
@@ -281,7 +279,48 @@ pub fn start() -> anyhow::Result<()> {
     if !ok {
         anyhow::bail!("{}", out.trim());
     }
+    release();
     Ok(())
+}
+
+const HELD: &str = "service-held.txt";
+
+fn held_file() -> Option<std::path::PathBuf> {
+    let dir = std::path::PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("HolyZapret");
+    let _ = std::fs::create_dir_all(&dir);
+    Some(dir.join(HELD))
+}
+
+pub fn hold(why: &str) -> bool {
+    if query(SERVICE) != ServiceState::Running {
+        return false;
+    }
+    if let Some(f) = held_file() {
+        let _ = std::fs::write(f, why);
+    }
+    run_hidden("net", &["stop", SERVICE]);
+    true
+}
+
+fn release() {
+    if let Some(f) = held_file() {
+        let _ = std::fs::remove_file(f);
+    }
+}
+
+pub fn recover_held(paths: &Paths) -> Option<Result<String, String>> {
+    let f = held_file()?;
+    let why = std::fs::read_to_string(&f).ok()?;
+    let _ = std::fs::remove_file(&f);
+    let _op = exclusive();
+    if status(paths).active_strategy().is_none() || query(SERVICE) != ServiceState::Stopped {
+        return None;
+    }
+    stop_engines();
+    Some(match start() {
+        Ok(()) => Ok(format!("Защита снова включена: прошлый раз лаунчер остановил её ({}) и закрылся, не включив обратно", why.trim())),
+        Err(e) => Err(format!("Не удалось снова включить защиту после прошлого запуска: {e}. Включите её на главной")),
+    })
 }
 
 pub fn unload_windivert() -> anyhow::Result<()> {
@@ -356,6 +395,7 @@ pub fn drop_ours(name: &str, root: &std::path::Path) -> Dropped {
 }
 
 pub fn remove() -> Result<String, String> {
+    release();
     let (text, driver) = remove_all(None)?;
     Ok(match driver {
         Ok(None) => text,

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 pub type Key = (IpAddr, u16, IpAddr, u16);
 
 pub const SECOND: u64 = 1_000_000;
+const MAX_CUTS: usize = 64;
 pub const GRACE: u64 = SECOND / 10;
 pub const ROUND: u64 = SECOND / 10;
 pub const ROUNDS: u32 = 3;
@@ -195,6 +196,7 @@ struct State {
     shown: Totals,
     events: VecDeque<String>,
     notes: Vec<String>,
+    cuts: Vec<(String, &'static str)>,
     noted: usize,
     ticked: Option<u64>,
 }
@@ -493,6 +495,11 @@ impl Shared {
                 }
                 Kind::Cut => {
                     s.totals.cut += 1;
+                    if let (Some(t), Some((h, _))) = (tech, s.ips.get(&ip).cloned()) {
+                        if s.cuts.len() < MAX_CUTS {
+                            s.cuts.push((h, t));
+                        }
+                    }
                     "другие серверы в это время отвечали"
                 }
                 Kind::Unsure => {
@@ -516,6 +523,15 @@ impl Shared {
         let before = s.nets.len();
         s.nets.retain(|(_, t)| now.saturating_sub(*t) < FORGET_IP);
         s.version += (s.nets.len() != before) as u64;
+    }
+
+    #[cfg(test)]
+    pub fn cut(&self, host: &str, tech: &'static str) {
+        self.lock().cuts.push((host.to_string(), tech));
+    }
+
+    pub fn take_cuts(&self) -> Vec<(String, &'static str)> {
+        std::mem::take(&mut self.lock().cuts)
     }
 
     pub fn take_notes(&self) -> Vec<String> {

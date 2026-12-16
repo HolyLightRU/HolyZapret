@@ -1112,6 +1112,41 @@ mod quic_sim {
     }
 
     #[test]
+    fn video_cut_after_first_answer_moves_the_shared_quic_step() {
+        let t = Instant::now();
+        let last = |e: &Engine<u8>| e.recent.iter().last().and_then(|d| d.technique);
+        for mode in [QuicMode::Adaptive, QuicMode::Fake] {
+            let watch = std::sync::Arc::new(crate::qwatch::Shared::default());
+            let mut e = engine("youtube.com\ngooglevideo.com", "").with_quic(QuicCfg::new(mode, quic::tests::google()).unwrap());
+            e.track = true;
+            e.qwatch = Some(watch.clone());
+            let hosts: Vec<String> = (0..3).map(|i| format!("rr{i}---sn-cut.googlevideo.com")).collect();
+            for (i, h) in hosts.iter().enumerate() {
+                one(&mut e, h, 51000 + i as u16, t, true);
+            }
+            let first = last(&e);
+            for h in &hosts[..2] {
+                watch.cut(h, first.unwrap());
+            }
+            let _ = e.expire(t);
+            one(&mut e, "rr7---sn-new.googlevideo.com", 51010, t, true);
+            assert_eq!(last(&e), first, "{mode:?}: двух обрывов мало");
+            one(&mut e, &hosts[0], 51011, t, true);
+            watch.cut(&hosts[2], first.unwrap());
+            let _ = e.expire(t);
+            one(&mut e, "rr8---sn-new.googlevideo.com", 51012, t, true);
+            if mode == QuicMode::Adaptive {
+                assert_eq!(last(&e), Some("quic-random"), "три сервера оборвали видео, новый ответ оборванного не отменяет");
+                one(&mut e, &hosts[1], 51013, t, true);
+                assert_eq!(last(&e), Some("quic-random"), "оборванный сервер больше не держится за свой первый ответ");
+            } else {
+                assert_eq!(last(&e), first, "без самоподстройки QUIC обрывы ничего не меняют");
+            }
+            assert!(watch.take_cuts().is_empty());
+        }
+    }
+
+    #[test]
     fn video_server_quic_block_is_temporary_and_not_saved() {
         let mut t = Instant::now();
         let mut e = video_eng();

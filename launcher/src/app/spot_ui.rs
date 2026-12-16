@@ -181,7 +181,7 @@ fn cover(p: &egui::Painter, at: egui::Pos2, color: Color32, alpha: f32) {
     soft(p, egui::pos2(at.x, at.y - g.size().y / 2.0), &g, color, 6.5, alpha);
 }
 
-fn hidden_text(ui: &mut egui::Ui, text: &str) {
+pub(super) fn hidden_text(ui: &mut egui::Ui, text: &str) {
     let width = (ui.available_width() - 40.0).max(60.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::hover());
     let t = ui.ctx().animate_bool_with_time(resp.id.with("show"), resp.hovered(), FADE);
@@ -207,7 +207,7 @@ fn hidden_input(ui: &mut egui::Ui, value: &mut String, width: f32) -> egui::Resp
     resp
 }
 
-fn hidden_qr(ui: &mut egui::Ui, text: &str, side: f32) {
+pub(super) fn hidden_qr(ui: &mut egui::Ui, text: &str, side: f32) {
     let (rect, resp) = ui.allocate_exact_size(Vec2::splat(side), Sense::hover());
     let t = ui.ctx().animate_bool_with_time(resp.id.with("show"), resp.hovered(), FADE);
     ui.painter().rect_filled(rect, CornerRadius::same(12), Color32::WHITE);

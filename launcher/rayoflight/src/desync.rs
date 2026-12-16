@@ -237,11 +237,15 @@ fn base_fake<'a>(cfg: &'a Config, tech: &Technique, rnd: &mut dyn FnMut(&mut [u8
 
 pub fn fake_from(base: &[u8], hello: &[u8], rnd: &mut dyn FnMut(&mut [u8])) -> Vec<u8> {
     let mut f = base.to_vec();
-    rnd(&mut f[11..43]);
-    let sid = f[43] as usize;
-    rnd(&mut f[44..44 + sid]);
-    if let Some(real) = tls::session_id(hello).filter(|s| s.len() == sid) {
-        f[44..44 + sid].copy_from_slice(real);
+    let n = f.len();
+    if n > 11 {
+        rnd(&mut f[11..43.min(n)]);
+    }
+    let Some(&sid) = f.get(43) else { return f };
+    let end = (44 + sid as usize).min(n);
+    rnd(&mut f[44.min(end)..end]);
+    if let Some(real) = tls::session_id(hello).filter(|s| 44 + s.len() == end) {
+        f[44..end].copy_from_slice(real);
     }
     f
 }

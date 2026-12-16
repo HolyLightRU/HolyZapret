@@ -917,6 +917,7 @@ impl App {
             out.push(("Компьютер как шлюз".into(), vec![crate::core::gateway::report_line(gw.as_ref())]));
         }
         out.push(("Хот-спот".into(), self.spot.report()));
+        out.push(("Доступ из интернета".into(), crate::core::remote::report_lines()));
         let devices = crate::core::lanproxy::control::report_lines();
         if !devices.is_empty() {
             out.push(("Раздача: что запрашивают устройства".into(), devices));

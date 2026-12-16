@@ -8,6 +8,7 @@ use std::time::Duration;
 
 const API: &str = "https://api.github.com/repos/HolyLightRU/HolyZapret/releases/latest";
 const ALL: &str = "https://api.github.com/repos/HolyLightRU/HolyZapret/releases?per_page=30";
+const PAGES: &str = "https://github.com/HolyLightRU/HolyZapret/releases";
 const TMP_DIR: &str = ".update.tmp";
 const SKIP_DIRS: [&str; 4] = ["launcher", ".git", ".idea", TMP_DIR];
 const LOCKING: [&str; 2] = ["HolyZapret.exe", "winws.exe"];
@@ -130,10 +131,57 @@ fn release_of(v: &serde_json::Value) -> anyhow::Result<Release> {
 
 pub fn latest(test: bool) -> anyhow::Result<Release> {
     let url = if test { ALL } else { API };
-    let json = super::fetch::with_retry(3, || {
-        Ok(agent(30).get(url).header("Accept", "application/vnd.github+json").call()?.body_mut().read_to_string()?)
-    })?;
-    if test { parse_newest(&json) } else { parse_stable(&json) }
+    let api = super::fetch::with_retry(2, || {
+        let json = agent(20).get(url).header("Accept", "application/vnd.github+json").call()?.body_mut().read_to_string()?;
+        if test { parse_newest(&json) } else { parse_stable(&json) }
+    });
+    match api {
+        Ok(rel) => Ok(rel),
+        Err(e) => from_pages(test).map_err(|_| e),
+    }
+}
+
+fn from_pages(test: bool) -> anyhow::Result<Release> {
+    let tag = if test {
+        let atom = agent(20).get(&format!("{PAGES}.atom")).call()?.body_mut().read_to_string()?;
+        newest_tag(&atom).ok_or_else(|| anyhow::anyhow!("на GitHub нет подходящих версий"))?
+    } else {
+        let quiet: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(20)))
+            .user_agent("HolyZapret-Launcher")
+            .max_redirects(0)
+            .build()
+            .into();
+        let resp = quiet.get(&format!("{PAGES}/latest")).call()?;
+        let place = resp.headers().get("location").and_then(|v| v.to_str().ok()).unwrap_or("");
+        tag_in(place).ok_or_else(|| anyhow::anyhow!("GitHub не назвал последнюю версию"))?
+    };
+    let rel = release_by_tag(&tag).ok_or_else(|| anyhow::anyhow!("непонятная версия на GitHub"))?;
+    if !test && is_test(&rel.version) {
+        anyhow::bail!("GitHub предложил тестовую версию {} вместо обычного релиза", rel.version);
+    }
+    Ok(rel)
+}
+
+fn tag_in(text: &str) -> Option<String> {
+    let rest = &text[text.find("/releases/tag/")? + "/releases/tag/".len()..];
+    let tag: String = rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '.' || *c == '-').collect();
+    (!tag.is_empty() && tag.len() <= 40 && Version::parse(&tag).is_some()).then_some(tag)
+}
+
+fn newest_tag(atom: &str) -> Option<String> {
+    atom.match_indices("/releases/tag/")
+        .filter_map(|(i, _)| tag_in(&atom[i..]))
+        .filter_map(|t| Version::parse(&t).map(|v| (v, t)))
+        .max_by(|a, b| a.0.cmp(&b.0))
+        .map(|(_, t)| t)
+}
+
+fn release_by_tag(tag: &str) -> Option<Release> {
+    let version = strip_v(tag).to_string();
+    Version::parse(&version)?;
+    let zip_url = format!("{PAGES}/download/{tag}/Holy-Zapret-{version}.zip");
+    Some(Release { sha_url: Some(format!("{zip_url}.sha256")), version, zip_url })
 }
 
 pub fn notes(version: &str) -> anyhow::Result<String> {
@@ -365,7 +413,46 @@ fn put(src: &Path, dest: &Path, self_exe: Option<&Path>) -> anyhow::Result<bool>
     }
 }
 
-fn copy_over(src_root: &Path, root: &Path, self_exe: Option<&Path>, sum: &mut Summary) -> anyhow::Result<()> {
+struct Undo {
+    dir: PathBuf,
+    steps: Vec<(PathBuf, Option<PathBuf>)>,
+}
+
+impl Undo {
+    fn new(dir: PathBuf) -> Undo {
+        Undo { dir, steps: Vec::new() }
+    }
+
+    fn before(&mut self, rel: &Path, dest: &Path) -> anyhow::Result<()> {
+        if !dest.is_file() {
+            self.steps.push((dest.to_path_buf(), None));
+            return Ok(());
+        }
+        let keep = self.dir.join(rel);
+        if let Some(parent) = keep.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(dest, &keep).map_err(|e| anyhow::anyhow!("не удалось сохранить копию {}: {e}", rel.display()))?;
+        self.steps.push((dest.to_path_buf(), Some(keep)));
+        Ok(())
+    }
+
+    fn roll_back(&self, self_exe: Option<&Path>) -> usize {
+        let mut failed = 0;
+        for (dest, keep) in self.steps.iter().rev() {
+            let ok = match keep {
+                Some(k) => put(k, dest, self_exe).is_ok(),
+                None => !dest.exists() || fs::remove_file(dest).is_ok() || fs::rename(dest, old_path(dest)).is_ok(),
+            };
+            if !ok {
+                failed += 1;
+            }
+        }
+        failed
+    }
+}
+
+fn copy_over(src_root: &Path, root: &Path, self_exe: Option<&Path>, sum: &mut Summary, undo: &mut Undo) -> anyhow::Result<()> {
     let mut files = Vec::new();
     walk(src_root, &mut files)?;
     files.sort();
@@ -381,6 +468,7 @@ fn copy_over(src_root: &Path, root: &Path, self_exe: Option<&Path>, sum: &mut Su
             Rule::Keep if existed => sum.preserved += 1,
             Rule::Replace if existed && same_content(&src, &dest) => sum.unchanged += 1,
             _ => {
+                undo.before(&rel, &dest)?;
                 if put(&src, &dest, self_exe)? {
                     sum.self_replaced = true;
                 }
@@ -408,7 +496,14 @@ fn install_zip(paths: &Paths, bytes: &[u8], version: &str) -> anyhow::Result<Sum
         let src = release_root(&tmp)?;
         let self_exe = std::env::current_exe().ok();
         let mut sum = Summary { version: version.to_string(), ..Default::default() };
-        copy_over(&src, &paths.root, self_exe.as_deref(), &mut sum)?;
+        let mut undo = Undo::new(tmp.join(".backup"));
+        if let Err(e) = copy_over(&src, &paths.root, self_exe.as_deref(), &mut sum, &mut undo) {
+            let failed = undo.roll_back(self_exe.as_deref());
+            if failed == 0 {
+                anyhow::bail!("{e}. Обновление отменено, прежние файлы возвращены");
+            }
+            anyhow::bail!("{e}. Обновление отменено, но {failed} файлов вернуть не удалось: скачайте архив с GitHub заново");
+        }
         sum.moved = tidy_root(&src, &paths.root);
         Ok(sum)
     })();
@@ -922,6 +1017,26 @@ mod tests {
     }
 
     #[test]
+    fn broken_update_puts_every_file_back() {
+        let base = temp("undo");
+        let root = base.join("HolyZapret");
+        local_install(&root);
+        fs::create_dir_all(root.join("zz").join("late.txt")).unwrap();
+        let paths = Paths { root: root.clone() };
+        let mut entries = release_entries();
+        entries.push(("zz/late.txt", "late"));
+        let zip = build_zip("", &entries);
+        let err = install_zip(&paths, &zip, "9.9.9").unwrap_err().to_string();
+        assert!(err.contains("прежние файлы возвращены"), "{err}");
+        assert_eq!(read(&root, "bin/HolyZapret.exe"), "old-engine");
+        assert_eq!(read(&root, "bin/WinDivert.dll"), "old-dll");
+        assert_eq!(read(&root, "manager.bat"), "set \"LOCAL_VERSION=1.0.0\"");
+        assert!(!root.join("new").join("added.txt").exists());
+        assert!(!root.join(TMP_DIR).exists());
+        fs::remove_dir_all(&base).unwrap();
+    }
+
+    #[test]
     fn nested_release_folder_and_locked_file() {
         let root = temp("nested");
         local_install(&root);
@@ -954,6 +1069,28 @@ mod tests {
         assert!(install_zip(&paths, b"garbage", "9.9.9").is_err());
         fs::remove_dir_all(&root).unwrap();
     }
+
+    #[test]
+    fn version_is_found_on_github_pages_when_the_api_is_out_of_reach() {
+        assert_eq!(tag_in("https://github.com/HolyLightRU/HolyZapret/releases/tag/v3.4.0").as_deref(), Some("v3.4.0"));
+        assert_eq!(tag_in("https://github.com/x/releases/tag/v3.4.1-beta.1?x=1").as_deref(), Some("v3.4.1-beta.1"));
+        assert_eq!(tag_in("https://github.com/x/releases/tag/v3.4.0/../../evil"), Some("v3.4.0".to_string()));
+        assert_eq!(tag_in("https://github.com/x/releases"), None);
+        assert_eq!(tag_in("/releases/tag/nonsense"), None);
+        let atom = r#"<link href="https://github.com/x/releases/tag/v3.4.0"/><link href="https://github.com/x/releases/tag/v3.4.1-beta.1"/><link href="https://github.com/x/releases/tag/v3.3.0"/>"#;
+        assert_eq!(newest_tag(atom).as_deref(), Some("v3.4.1-beta.1"));
+        let rel = release_by_tag("v3.4.1-beta.1").unwrap();
+        assert_eq!(rel.version, "3.4.1-beta.1");
+        assert_eq!(rel.zip_url, "https://github.com/HolyLightRU/HolyZapret/releases/download/v3.4.1-beta.1/Holy-Zapret-3.4.1-beta.1.zip");
+        assert_eq!(rel.sha_url.as_deref(), Some("https://github.com/HolyLightRU/HolyZapret/releases/download/v3.4.1-beta.1/Holy-Zapret-3.4.1-beta.1.zip.sha256"));
+    }
+
+    #[test]
+    #[ignore]
+    fn github_pages_name_the_latest_release_live() {
+        let rel = from_pages(false).unwrap();
+        assert!(!is_test(&rel.version));
+        let beta = from_pages(true).unwrap();
+        assert!(!is_newer(&beta.version, &rel.version));
+    }
 }
-
-

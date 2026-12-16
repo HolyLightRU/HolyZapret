@@ -19,7 +19,7 @@ const LAST: usize = ROTATION.len() - 1;
 #[derive(Default)]
 pub(super) struct Video {
     pub idx: usize,
-    votes: HashMap<String, (bool, Instant)>,
+    votes: HashMap<String, (bool, Instant, bool)>,
     alive: Option<Instant>,
     blocked: Option<Instant>,
     servers: HashMap<String, Instant>,
@@ -101,23 +101,44 @@ impl<A: Clone> Engine<A> {
         if !good && self.video.alive.is_none_or(|t| p.since.saturating_duration_since(t) > GROUP_ALIVE) {
             return;
         }
+        self.video_vote(host, good, p.since, false);
+    }
+
+    pub(super) fn video_cut(&mut self, host: &str, tech: &str, at: Instant) {
+        if !is_video(host) || !self.quic.as_ref().is_some_and(|c| c.mode == super::quicflow::QuicMode::Adaptive) {
+            return;
+        }
+        if let Some(m) = self.qmemory.get_mut(host) {
+            m.ok = m.ok.saturating_sub(1);
+        }
+        if self.video.idx >= LAST || ROTATION[self.video.idx].tech() != tech {
+            return;
+        }
+        self.video_vote(host, false, at, true);
+    }
+
+    fn video_vote(&mut self, host: &str, good: bool, at: Instant, cut: bool) {
         let v = &mut self.video;
-        v.votes.retain(|_, (_, at)| p.since.saturating_duration_since(*at) < GROUP_WINDOW);
+        v.votes.retain(|_, (_, t, _)| at.saturating_duration_since(*t) < GROUP_WINDOW);
         if v.votes.len() >= MAX_VOTES && !v.votes.contains_key(host) {
             return;
         }
-        v.votes.insert(host.to_string(), (good, p.since));
-        let bad = v.votes.values().filter(|(ok, _)| !ok).count();
+        if good && v.votes.get(host).is_some_and(|(_, _, was_cut)| *was_cut) {
+            return;
+        }
+        v.votes.insert(host.to_string(), (good, at, cut));
+        let bad = v.votes.values().filter(|(ok, _, _)| !ok).count();
         let fine = v.votes.len() - bad;
         if bad < GROUP_BAD || bad <= fine * 2 {
             return;
         }
         v.idx += 1;
         v.votes.clear();
-        v.blocked = (v.idx == LAST).then_some(p.since);
+        v.blocked = (v.idx == LAST).then_some(at);
         let to = ROTATION[v.idx].tech();
         if self.notes.len() < 1000 {
-            self.notes.push(format!("QUIC: серверы видео YouTube не отвечают (серверов {bad}), для новых серверов теперь {to}"));
+            let why = if cut { "обрывают видео после первых данных" } else { "не отвечают" };
+            self.notes.push(format!("QUIC: серверы видео YouTube {why} (серверов {bad}), для новых серверов теперь {to}"));
         }
     }
 

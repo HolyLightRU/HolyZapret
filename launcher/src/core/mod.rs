@@ -28,6 +28,7 @@ pub mod problem;
 pub mod procs;
 pub mod ray;
 pub mod relocate;
+pub mod remote;
 pub mod report;
 pub mod reset;
 pub mod selfupdate;

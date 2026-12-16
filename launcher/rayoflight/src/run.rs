@@ -1074,7 +1074,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
         eng.servers = Some(servers.clone());
         eng.no_video_quic = run.mode != vtest::Mode::Now;
     }
-    let qwatch = (guard::TEST && test.is_none() && args.quic.is_some() && args.memory.is_some()).then(crate::qwatch::shared);
+    let qwatch = (test.is_none() && args.quic.is_some() && args.memory.is_some()).then(crate::qwatch::shared);
     eng.qwatch = qwatch.clone();
     let memory_out = args.memory.clone().filter(|_| test.is_none());
     eng.autolist = args.autolist.is_some() && test.is_none();

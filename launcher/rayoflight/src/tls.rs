@@ -106,7 +106,7 @@ pub fn resized(hello: &[u8], total: usize) -> Option<Vec<u8>> {
     let cut = hello.len() - total;
     let e = find_ext(hello, 0x15)?;
     let len = be16(hello, e.at - 2)?;
-    if len < cut {
+    if len < cut || hello.len() < e.at + cut {
         return None;
     }
     let ext_total = extensions_at(hello)?;
@@ -162,6 +162,46 @@ pub fn with_padding(hello: &[u8], total: usize) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn broken_hellos_never_panic() {
+        let base = crate::desync::FAKE_DEFAULT;
+        let mut seed = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let cfg = crate::desync::Config::general(vec![0u8; 681]).unwrap();
+        for _ in 0..30000 {
+            let mut h = if next() % 2 == 0 { base.to_vec() } else { with_padding(base, 1800).unwrap() };
+            for _ in 0..(next() % 6) {
+                let at = (next() as usize) % h.len();
+                h[at] = next() as u8;
+            }
+            if next() % 3 == 0 {
+                h.truncate((next() as usize) % h.len());
+            }
+            if h.len() > 5 && next() % 2 == 0 {
+                h[5] = 1;
+                h[0] = 0x16;
+                h[1] = 3;
+            }
+            let _ = sni(&h);
+            let _ = sni_range(&h);
+            let _ = with_sni(&h, "max.ru");
+            let _ = with_padding(&h, 1800);
+            let _ = resized(&h, (next() as usize) % 1800);
+            let _ = crate::desync::copy_fake(&h, "www.google.com");
+            let mut rnd = |b: &mut [u8]| b.fill(7);
+            let _ = crate::desync::fake_from(&h, base, &mut rnd);
+            let _ = crate::desync::fake_from(base, &h, &mut rnd);
+            for tech in crate::desync::TECHNIQUES.iter().filter(|t| t.copy) {
+                let _ = crate::desync::named_fake(&cfg, tech, &h, "vk.com", &mut rnd);
+            }
+        }
+    }
 
     pub const DEFAULT_FAKE: &[u8] = include_bytes!("../assets/fake_tls_default.bin");
 

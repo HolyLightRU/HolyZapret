@@ -317,11 +317,8 @@ struct Pause {
 }
 
 fn pause() -> Pause {
-    let was_running = service::query(service::SERVICE) == ServiceState::Running;
     let had_divert = service::query("WinDivert") != ServiceState::NotInstalled;
-    if was_running {
-        super::run_hidden("net", &["stop", service::SERVICE]);
-    }
+    let was_running = service::hold("подбор приёма для сайта");
     picker::stop_engine(None);
     Pause { was_running, had_divert }
 }

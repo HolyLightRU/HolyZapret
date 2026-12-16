@@ -486,7 +486,7 @@ async fn udp_relay(mut s: TcpStream, stats: Arc<Stats>, local: bool) -> anyhow::
     Ok(())
 }
 
-async fn dial(host: &str, port: u16, local: bool, warp: Option<SocketAddr>) -> anyhow::Result<TcpStream> {
+pub(crate) async fn dial(host: &str, port: u16, local: bool, warp: Option<SocketAddr>) -> anyhow::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = timeout(CONNECT, tokio::net::lookup_host((host, port)))
         .await
         .map_err(|_| anyhow::anyhow!("{host}: DNS не ответил"))??

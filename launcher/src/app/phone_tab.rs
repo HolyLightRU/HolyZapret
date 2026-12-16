@@ -574,6 +574,8 @@ impl App {
                     }
                 });
             }
+            ui.add_space(2.0);
+            self.remote_card(ui, ctx);
             if self.spot_shown(&spot) {
                 ui.add_space(2.0);
                 self.spot_card(ui, ctx, &spot);

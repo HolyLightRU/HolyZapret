@@ -1802,6 +1802,11 @@ impl<A: Clone> Engine<A> {
             }
         }
         due.extend(self.ws_release(now));
+        if let Some(w) = self.qwatch.clone() {
+            for (host, tech) in w.take_cuts() {
+                self.video_cut(&host, tech, now);
+            }
+        }
         let mut quic_out = self.expire_quic(now);
         self.expire_udp(now);
         self.expire_unsure(now);

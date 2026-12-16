@@ -40,6 +40,8 @@ pub fn clear_lists(dirs: &[PathBuf]) -> anyhow::Result<usize> {
 
 pub fn run(paths: &Paths) -> anyhow::Result<usize> {
     super::tgproxy::control::stop();
+    super::remote::stop();
+    super::remote::forget();
     super::lanproxy::control::shutdown();
     let _ = super::lanproxy::control::enable(false);
     let cleared = clear_lists(&list_dirs(paths))?;

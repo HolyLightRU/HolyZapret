@@ -887,11 +887,8 @@ pub fn run(
         emit(Event::Failed("curl.exe не найден: он входит в Windows 10 1803 и новее".into()));
         return;
     }
-    let was_running = service::query(service::SERVICE) == ServiceState::Running;
     let had_divert = service::query("WinDivert") != ServiceState::NotInstalled;
-    if was_running {
-        run_hidden("net", &["stop", service::SERVICE]);
-    }
+    let was_running = service::hold("подбор приёма");
     stop_engine(None);
     let targets = Arc::new(targets);
     let extra = if thorough { 2 + control::FINALISTS.min(strategies.len()) } else { 1 };

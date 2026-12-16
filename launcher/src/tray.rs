@@ -187,8 +187,10 @@ pub fn clear_notice() {
 }
 
 pub fn exit() -> ! {
+    hide_window();
     crate::core::spotcare::before_exit();
     crate::core::warpauto::on_exit();
+    crate::core::remote::stop();
     crate::core::uninstall::before_exit();
     clear_notice();
     std::process::exit(0)

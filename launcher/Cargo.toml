@@ -12,6 +12,7 @@ base64 = "0.23"
 ctr = "0.9"
 getrandom = "0.3"
 qrcodegen = "1.8"
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 sha2 = "0.10"
 tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
@@ -51,4 +52,4 @@ incremental = true
 members = ["rayoflight"]
 
 [workspace.package]
-version = "3.4.1-beta.1"
+version = "3.5.0"

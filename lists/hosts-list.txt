@@ -96,7 +96,6 @@
 45.155.204.190 ap-gew1.spotify.com
 45.155.204.190 spclient.wg.spotify.com
 45.155.204.190 api-partner.spotify.com
-45.155.204.190 api.github.com
 45.155.204.190 api.individual.githubcopilot.com
 45.155.204.190 proxy.individual.githubcopilot.com
 45.155.204.190 elevenlabs.io

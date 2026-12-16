@@ -308,7 +308,53 @@ pub struct Resolver {
     pub fixed: AtomicU64,
     pub failed: AtomicU64,
     noted: Mutex<HashMap<String, Instant>>,
+    flying: Mutex<HashMap<(String, u16), Arc<Flight>>>,
     ask: Box<dyn Fn(&str, &[u8]) -> Option<Vec<u8>> + Send + Sync>,
+}
+
+#[derive(Default)]
+struct Flight {
+    done: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+
+struct Landing<'a> {
+    r: &'a Resolver,
+    key: (String, u16),
+    flight: Arc<Flight>,
+}
+
+impl Drop for Landing<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.r.flying.lock() {
+            f.remove(&self.key);
+        }
+        if let Ok(mut d) = self.flight.done.lock() {
+            *d = true;
+        }
+        self.flight.wake.notify_all();
+    }
+}
+
+const MAX_FIXING: usize = 48;
+static FIXING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct Fixing;
+
+impl Fixing {
+    fn take() -> Option<Fixing> {
+        if FIXING.fetch_add(1, Ordering::Relaxed) >= MAX_FIXING {
+            FIXING.fetch_sub(1, Ordering::Relaxed);
+            return None;
+        }
+        Some(Fixing)
+    }
+}
+
+impl Drop for Fixing {
+    fn drop(&mut self) {
+        FIXING.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 impl Resolver {
@@ -325,23 +371,57 @@ impl Resolver {
             fixed: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             noted: Mutex::new(HashMap::new()),
+            flying: Mutex::new(HashMap::new()),
             ask,
         }
     }
 
-    pub fn resolve(&self, name: &str, qtype: u16, now: Instant) -> Result<Vec<u8>, bool> {
-        let key = (name.to_string(), qtype);
-        if let Some((m, until)) = self.cache.lock().map_err(|_| false)?.get(&key) {
+    fn known(&self, key: &(String, u16), now: Instant) -> Option<Result<Vec<u8>, bool>> {
+        if let Some((m, until)) = self.cache.lock().ok()?.get(key) {
             if *until > now {
-                return Ok(m.clone());
+                return Some(Ok(m.clone()));
             }
         }
-        if self.confirmed.lock().map_err(|_| false)?.get(&key).is_some_and(|t| *t > now) {
-            return Err(true);
+        if self.confirmed.lock().ok()?.get(key).is_some_and(|t| *t > now) {
+            return Some(Err(true));
+        }
+        None
+    }
+
+    pub fn resolve(&self, name: &str, qtype: u16, now: Instant) -> Result<Vec<u8>, bool> {
+        let key = (name.to_string(), qtype);
+        if let Some(r) = self.known(&key, now) {
+            return r;
         }
         if self.paused.lock().map_err(|_| false)?.is_some_and(|t| t > now) {
             return Err(false);
         }
+        let (flight, ahead) = {
+            let mut f = self.flying.lock().map_err(|_| false)?;
+            match f.get(&key) {
+                Some(fl) => (fl.clone(), true),
+                None => {
+                    let fl = Arc::new(Flight::default());
+                    f.insert(key.clone(), fl.clone());
+                    (fl, false)
+                }
+            }
+        };
+        if ahead {
+            let fl = flight;
+            let mut done = fl.done.lock().map_err(|_| false)?;
+            let until = Instant::now() + TIMEOUT * SERVERS.len() as u32 + Duration::from_secs(1);
+            while !*done {
+                let left = until.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    break;
+                }
+                done = fl.wake.wait_timeout(done, left).map_err(|_| false)?.0;
+            }
+            drop(done);
+            return self.known(&key, now).unwrap_or(Err(false));
+        }
+        let _landing = Landing { r: self, key: key.clone(), flight };
         let body = query(name, qtype);
         let mut reached = false;
         for server in SERVERS {
@@ -491,8 +571,13 @@ fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid
             handle.send(&pkt, &addr);
             return;
         }
+        let Some(slot) = Fixing::take() else {
+            handle.send(&pkt, &addr);
+            return;
+        };
         let (handle, r, log, told, seen) = (handle.clone(), r.clone(), log.clone(), told.clone(), seen.cloned());
         std::thread::spawn(move || {
+            let _slot = slot;
             let Some(u) = packet::parse_udp(&pkt) else { return };
             match r.avoiding(&q.name, q.qtype, &skip) {
                 Some(good) => {
@@ -518,8 +603,13 @@ fn handle_packet(handle: &Arc<Handle>, r: &Arc<Resolver>, wanted: &Wanted, avoid
         handle.send(&pkt, &addr);
         return;
     }
+    let Some(slot) = Fixing::take() else {
+        handle.send(&pkt, &addr);
+        return;
+    };
     let (handle, r, log, told, seen) = (handle.clone(), r.clone(), log.clone(), told.clone(), seen.cloned());
     std::thread::spawn(move || {
+        let _slot = slot;
         let Some(u) = packet::parse_udp(&pkt) else { return };
         match r.fix(u.payload(), Instant::now()) {
             Some(Fix::Replaced(good, q, v)) => {
@@ -627,6 +717,29 @@ mod tests {
         }
         assert!(dead.paused.lock().unwrap().is_some());
         assert_eq!(dead.failed.load(Ordering::Relaxed), PAUSE_AFTER as u64);
+    }
+
+    #[test]
+    fn same_bad_answers_at_once_ask_encrypted_dns_once() {
+        let calls = Arc::new(AtomicU32::new(0));
+        let c = calls.clone();
+        let r = Arc::new(Resolver::with(Box::new(move |_, body| {
+            c.fetch_add(1, Ordering::Relaxed);
+            std::thread::sleep(Duration::from_millis(300));
+            let q = question(body)?;
+            Some(response(&q.name, q.qtype, 0, &[ip("142.250.74.110")], 300))
+        })));
+        let now = Instant::now();
+        let bad = response("www.youtube.com", TYPE_A, 3, &[], 0);
+        let all: Vec<_> = (0..10)
+            .map(|_| {
+                let (r, bad) = (r.clone(), bad.clone());
+                std::thread::spawn(move || matches!(r.fix(&bad, now), Some(Fix::Replaced(..))))
+            })
+            .collect();
+        assert!(all.into_iter().all(|t| t.join().unwrap()));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+        assert!(r.flying.lock().unwrap().is_empty());
     }
 
     #[test]
