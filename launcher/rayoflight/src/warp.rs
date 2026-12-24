@@ -369,18 +369,15 @@ fn readable(s: &TcpStream) -> bool {
     unsafe { WSAPoll(&mut p, 1, PUMP_WAKE.as_millis() as i32) != 0 }
 }
 
-fn pump(mut from: TcpStream, mut to: TcpStream, broken: &AtomicBool) {
+fn pump(mut from: &TcpStream, mut to: &TcpStream, broken: &AtomicBool) {
     let mut buf = vec![0u8; 32 * 1024];
     while !broken.load(Ordering::Relaxed) {
-        if !readable(&from) {
+        if !readable(from) {
             continue;
         }
         match from.read(&mut buf) {
-            Ok(0) => {
-                let _ = to.shutdown(Shutdown::Write);
-                return;
-            }
-            Ok(n) if to.write_all(&buf[..n]).is_ok() => {}
+            Ok(0) if to.shutdown(Shutdown::Write).is_ok() => return,
+            Ok(n) if n > 0 && to.write_all(&buf[..n]).is_ok() => {}
             _ => broken.store(true, Ordering::Relaxed),
         }
     }
@@ -421,13 +418,11 @@ fn serve<A: Clone + Send + 'static>(shared: Arc<Shared>, engine: Arc<Mutex<Engin
         if !answer.is_empty() && app.write_all(&answer).is_ok() {
             let _ = app.set_read_timeout(None);
             let _ = s.set_read_timeout(None);
-            if let (Ok(a2), Ok(s2)) = (app.try_clone(), s.try_clone()) {
-                let broken = AtomicBool::new(false);
-                std::thread::scope(|t| {
-                    t.spawn(|| pump(a2, s2, &broken));
-                    pump(s, app, &broken);
-                });
-            }
+            let broken = AtomicBool::new(false);
+            std::thread::scope(|t| {
+                t.spawn(|| pump(&app, &s, &broken));
+                pump(&s, &app, &broken);
+            });
         }
     }
     shared.active.fetch_sub(1, Ordering::Relaxed);
