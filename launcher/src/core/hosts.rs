@@ -2,9 +2,12 @@ use super::net::{self, RAW_BASE};
 use super::paths::Paths;
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::PathBuf;
+use std::net::{IpAddr, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
-fn hosts_file() -> PathBuf {
+pub(super) fn hosts_file() -> PathBuf {
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     PathBuf::from(root).join(r"System32\drivers\etc\hosts")
 }
@@ -112,9 +115,146 @@ pub fn apply(paths: &Paths) -> anyhow::Result<Vec<String>> {
     Ok(log)
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Trouble {
+    Unreadable,
+    Ignored,
+}
+
+const USERS: &str = "S-1-5-32-545";
+const DNS_SERVICE: [&str; 5] = [USERS, "S-1-1-0", "S-1-5-11", "S-1-5-20", "S-1-5-6"];
+
+fn opens_for_dns(rules: &[(bool, u32, String)]) -> bool {
+    const READ: u32 = 0x1 | 0x8000_0000 | 0x1000_0000;
+    rules.iter().find(|(_, mask, sid)| mask & READ != 0 && DNS_SERVICE.contains(&sid.as_str())).is_some_and(|(allow, ..)| *allow)
+}
+
+fn rules(path: &Path) -> Option<Vec<(bool, u32, String)>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, DACL_SECURITY_INFORMATION, GetAce, INHERIT_ONLY_ACE};
+    let name: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let (mut dacl, mut sd) = (std::ptr::null_mut::<ACL>(), std::ptr::null_mut());
+    unsafe {
+        if GetNamedSecurityInfoW(name.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, std::ptr::null_mut(), std::ptr::null_mut(), &mut dacl, std::ptr::null_mut(), &mut sd) != 0 {
+            return None;
+        }
+        let mut out = (!dacl.is_null()).then(Vec::new);
+        if let Some(out) = out.as_mut() {
+            for i in 0..(*dacl).AceCount as u32 {
+                let mut p = std::ptr::null_mut();
+                if GetAce(dacl, i, &mut p) == 0 {
+                    continue;
+                }
+                let head = *(p as *const ACE_HEADER);
+                if head.AceType > 1 || head.AceFlags as u32 & INHERIT_ONLY_ACE != 0 {
+                    continue;
+                }
+                let ace = p as *const ACCESS_ALLOWED_ACE;
+                let mut text = std::ptr::null_mut();
+                if ConvertSidToStringSidW(std::ptr::addr_of!((*ace).SidStart) as _, &mut text) != 0 {
+                    let len = (0..).take_while(|n| *text.add(*n) != 0).count();
+                    out.push((head.AceType == 0, (*ace).Mask, String::from_utf16_lossy(std::slice::from_raw_parts(text, len))));
+                    LocalFree(text as _);
+                }
+            }
+        }
+        LocalFree(sd as _);
+        out
+    }
+}
+
+fn readable(path: &Path) -> bool {
+    rules(path).is_none_or(|r| opens_for_dns(&r))
+}
+
+pub fn unreadable() -> bool {
+    static SEEN: Mutex<Option<(Instant, bool)>> = Mutex::new(None);
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    match *seen {
+        Some((at, bad)) if at.elapsed() < Duration::from_secs(3) => bad,
+        _ => {
+            let bad = !readable(&hosts_file());
+            *seen = Some((Instant::now(), bad));
+            bad
+        }
+    }
+}
+
+fn verdict(found: &[IpAddr], ip: IpAddr, readable: bool) -> Option<Trouble> {
+    match (!found.is_empty() && found.iter().all(|a| *a == ip), readable) {
+        (true, _) => None,
+        (_, false) => Some(Trouble::Unreadable),
+        _ => Some(Trouble::Ignored),
+    }
+}
+
+pub fn check(name: &str, ip: IpAddr) -> Option<Trouble> {
+    let mut last = None;
+    for i in 0..5 {
+        if i > 0 {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+        let found: Vec<IpAddr> = (name, 443u16).to_socket_addrs().map(|a| a.map(|a| a.ip()).collect()).unwrap_or_default();
+        last = verdict(&found, ip, readable(&hosts_file()));
+        if last != Some(Trouble::Ignored) {
+            break;
+        }
+    }
+    last
+}
+
+fn allow(path: &Path) -> bool {
+    super::run_hidden("icacls", &[&path.to_string_lossy(), "/grant", &format!("*{USERS}:(RX)")]);
+    readable(path)
+}
+
+pub fn allow_reading() -> Result<(), String> {
+    let done = allow(&hosts_file());
+    super::run_hidden("ipconfig", &["/flushdns"]);
+    done.then_some(()).ok_or_else(|| "Windows не дала изменить права на файл hosts".to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn file_closed_for_the_dns_service_is_noticed_and_opened() {
+        let dir = std::env::temp_dir().join(format!("hz-acl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("hosts");
+        fs::write(&file, "x").unwrap();
+        let me = format!("{}:(F)", std::env::var("USERNAME").unwrap());
+        let (ok, text) = crate::core::run_hidden("icacls", &[&file.to_string_lossy(), "/inheritance:r", "/grant:r", &me, "*S-1-5-18:(F)", "*S-1-5-32-544:(F)"]);
+        assert!(ok, "{text}");
+        assert!(!readable(&file), "{:?}", rules(&file));
+        assert!(allow(&file) && readable(&file), "{:?}", rules(&file));
+        assert_eq!(fs::read(&file).unwrap(), b"x");
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(readable(&file), "нет файла - нет и вопроса к правам");
+    }
+
+    #[test]
+    fn rules_are_read_in_order() {
+        let r = |allow, mask, sid: &str| (allow, mask, sid.to_string());
+        assert!(!opens_for_dns(&[]));
+        assert!(!opens_for_dns(&[r(true, 0x1F01FF, "S-1-5-18"), r(true, 0x1F01FF, "S-1-5-32-544")]));
+        assert!(opens_for_dns(&[r(true, 0x1200A9, USERS)]) && opens_for_dns(&[r(true, 0x1000_0000, "S-1-1-0")]));
+        assert!(!opens_for_dns(&[r(false, 0x1, "S-1-1-0"), r(true, 0x1200A9, USERS)]), "запрет сильнее");
+        assert!(!opens_for_dns(&[r(true, 0x100000, USERS)]), "без чтения не считается");
+    }
+
+    #[test]
+    fn record_works_only_when_windows_gives_that_address_alone() {
+        let (a, b): (IpAddr, IpAddr) = ([1, 1, 1, 1].into(), [2, 2, 2, 2].into());
+        assert_eq!(verdict(&[a, a], a, false), None);
+        assert_eq!(verdict(&[a, b], a, false), Some(Trouble::Unreadable));
+        assert_eq!(verdict(&[b], a, true), Some(Trouble::Ignored));
+        assert_eq!(verdict(&[], a, true), Some(Trouble::Ignored));
+    }
 
     #[test]
     fn dead_github_address_is_removed_and_the_rest_kept() {

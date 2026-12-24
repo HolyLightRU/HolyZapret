@@ -236,7 +236,7 @@ impl App {
         let exe = self.paths.as_ref().and_then(ray::exe);
         let mut act = None;
         let state = match (&exe, &self.ray.service) {
-            (None, _) => ("нет движка", RED, "Нет файла bin\\RayOfLight.exe: скачайте HolyZapret заново"),
+            (None, _) => ("нет движка", RED, crate::core::antivirus::MISSING),
             (_, Some(ServiceState::Running)) => ("работает", GREEN, "RayOfLight работает"),
             (_, Some(ServiceState::Stopped)) => ("служба остановлена", Color32::from_gray(170), "Служба остановлена, движок ждёт её запуска"),
             _ => ("выключен", Color32::from_gray(170), "Заработает, когда вы включите защиту на Главной"),

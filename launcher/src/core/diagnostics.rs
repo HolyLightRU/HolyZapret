@@ -108,7 +108,7 @@ pub fn netsh_timestamps(text: &str) -> Option<bool> {
 }
 
 pub fn hosts_mention_youtube(text: &str) -> bool {
-    text.lines().map(str::trim).filter(|l| !l.starts_with('#')).any(|l| {
+    text.lines().map(str::trim).filter(|l| !l.starts_with('#') && !l.ends_with(super::stream::pin::TAG)).any(|l| {
         let l = l.to_lowercase();
         l.contains("youtube.com") || l.contains("youtu.be")
     })
@@ -485,6 +485,8 @@ mod tests {
     fn hosts_and_paths() {
         assert!(hosts_mention_youtube("1.2.3.4 www.youtube.com\n"));
         assert!(!hosts_mention_youtube("# 1.2.3.4 youtube.com\n127.0.0.1 localhost\n"));
+        let ours = super::super::stream::pin::edit(b"", Some([1, 2, 3, 4].into())).unwrap().unwrap();
+        assert!(!hosts_mention_youtube(&String::from_utf8(ours).unwrap()), "строка режима стримера не мешает");
         assert!(has_cyrillic(Path::new(r"C:\Пользователи\zapret")));
         assert!(!has_cyrillic(Path::new(r"C:\zapret")));
         assert!(in_folder(Path::new(r"C:\Users\a\OneDrive\zapret"), Path::new(r"C:\Users\a\OneDrive")));

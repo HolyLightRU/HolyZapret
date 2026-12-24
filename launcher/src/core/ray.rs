@@ -955,6 +955,13 @@ pub fn log_tail(paths: &Paths, n: usize) -> Vec<String> {
     lines[lines.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
 }
 
+pub fn log_lines_about(paths: &Paths, what: &str, n: usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(log_path(paths)) else { return Vec::new() };
+    let text = String::from_utf8_lossy(&bytes);
+    let found: Vec<&str> = text.lines().filter(|l| l.contains(what)).collect();
+    found[found.len().saturating_sub(n)..].iter().map(|l| l.to_string()).collect()
+}
+
 pub fn last_line(paths: &Paths) -> Option<String> {
     let text = std::fs::read_to_string(log_path(paths)).ok()?;
     text.lines().rev().find(|l| !l.trim().is_empty()).map(str::to_string)

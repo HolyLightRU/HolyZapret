@@ -1,5 +1,5 @@
 use super::{Engine, Key, Outcome, Pending};
-use super::freeze::FREEZE_RESEND;
+use super::freeze::{FREEZE_RESEND, is_upload};
 use crate::desync;
 use std::time::{Duration, Instant};
 
@@ -21,6 +21,7 @@ pub(super) struct Unsure {
     isn: u32,
     since: Instant,
     next_seq: Option<u32>,
+    sent: u64,
     asked: Option<(u32, Instant)>,
     talked: bool,
     resend_from: Option<Instant>,
@@ -49,7 +50,7 @@ impl<A: Clone> Engine<A> {
         }
         self.set_outcome(p.id, Outcome::Answered, 0);
         self.trace_unsure(p.id, true);
-        self.unsure.insert(key, Unsure { p, isn, since: now, next_seq: None, asked: None, talked: false, resend_from: None, video });
+        self.unsure.insert(key, Unsure { p, isn, since: now, next_seq: None, sent: 0, asked: None, talked: false, resend_from: None, video });
         None
     }
 
@@ -61,12 +62,13 @@ impl<A: Clone> Engine<A> {
         } else if end {
             let hello_only = !u.video && !u.talked && now.saturating_duration_since(u.since) >= NONE_QUIET;
             let unanswered = u.asked.is_some_and(|(r, t)| r == rcv && now.saturating_duration_since(t) >= NONE_QUIET);
-            Some(if hello_only || unanswered { Verdict::Fail } else { Verdict::Unknown })
+            Some(if (hello_only || unanswered) && !is_upload(u.sent, rcv) { Verdict::Fail } else { Verdict::Unknown })
         } else if len > 1 {
             let stop = seq.wrapping_add(len);
-            let resent = u.next_seq.is_some_and(|n| (stop.wrapping_sub(n) as i32) <= 0);
-            if !resent {
+            let fresh = u.next_seq.map_or(len, |n| stop.wrapping_sub(n));
+            if fresh as i32 > 0 {
                 u.next_seq = Some(stop);
+                u.sent += fresh as u64;
                 u.talked = true;
                 u.resend_from = None;
                 if len >= REQUEST_MIN {
@@ -75,7 +77,8 @@ impl<A: Clone> Engine<A> {
                 None
             } else if u.asked.is_some_and(|(r, _)| r == rcv) {
                 let first = *u.resend_from.get_or_insert(now);
-                (now.saturating_duration_since(first) >= FREEZE_RESEND).then_some(Verdict::Fail)
+                let blame = if is_upload(u.sent, rcv) { Verdict::Unknown } else { Verdict::Fail };
+                (now.saturating_duration_since(first) >= FREEZE_RESEND).then_some(blame)
             } else {
                 u.resend_from = None;
                 None

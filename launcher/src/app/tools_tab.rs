@@ -19,11 +19,18 @@ impl App {
                     for l in lines {
                         send(tx, Lvl::Info, l);
                     }
-                    notify(tx, Lvl::Ok, format!("hosts обновлён, записей: {n}"));
+                    match hosts::unreadable() {
+                        true => notify(tx, Lvl::Err, "hosts обновлён, но Windows не может его прочитать. Нажмите «Исправить» в строке «Файл hosts»"),
+                        false => notify(tx, Lvl::Ok, format!("hosts обновлён, записей: {n}")),
+                    }
                 }
                 Err(e) => notify(tx, Lvl::Err, format!("Ошибка записи hosts: {e}")),
             }
         });
+    }
+
+    fn open_hosts(&mut self, ctx: &egui::Context) {
+        self.spawn(ctx, |_, tx| result_msg(tx, hosts::allow_reading().map(|_| "Windows снова читает файл hosts, записи действуют".to_string()).map_err(anyhow::Error::msg), "Файл hosts"));
     }
 
     pub(super) fn autostart_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, first: bool) {
@@ -253,6 +260,18 @@ impl App {
             ) {
                 self.auto_pick = auto;
             }
+            let mut stream = crate::core::settings::stream_mode();
+            if theme::setting_row(
+                ui,
+                false,
+                "Режим стримера",
+                "Включается сам, когда открыт OBS",
+                "На главной появится карточка: как идёт стрим, какой сервер YouTube лучше держит битрейт и что мешает. Пока идёт эфир, зрители не видят окно лаунчера, а обновления и уведомления ждут",
+                &mut stream,
+                true,
+            ) {
+                crate::core::settings::set_stream_mode(stream);
+            }
             let mut flow = self.flow;
             if theme::setting_row(ui, false, "Живые градиенты", "Цвета акцентов медленно перетекают", "Только пока окно лаунчера активно", &mut flow, true) {
                 self.flow = flow;
@@ -272,7 +291,7 @@ impl App {
 
     fn service_card(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let free = !self.busy && self.paths.is_some();
-        let mut hosts = false;
+        let (mut update_hosts, mut open_hosts) = (false, false);
         let mut discord = false;
         let mut remove = false;
         theme::card(ui, |ui| {
@@ -286,14 +305,27 @@ impl App {
                     self.share.open = true;
                 }
             });
-            action_row(ui, false, "Файл hosts", "Скачать hosts-list с GitHub, старый сохранится как hosts.bak", false, |ui| {
+            let closed = hosts::unreadable();
+            let about = if closed { "Windows не может его прочитать" } else { "Скачать hosts-list с GitHub, старый сохранится как hosts.bak" };
+            action_row(ui, false, "Файл hosts", about, false, |ui| {
                 if ui.add_enabled(free, crate::theme::GlassButton::new("Обновить")).clicked() {
-                    hosts = true;
+                    update_hosts = true;
+                }
+                if closed && ui.add_enabled(free, crate::theme::GlassButton::new("Исправить")).on_hover_text("Сейчас записи в этом файле не действуют. Кнопка вернёт обычное для Windows право на чтение").clicked() {
+                    open_hosts = true;
                 }
             });
             action_row(ui, false, "Кэш Discord", "Закроет Discord и очистит Cache, Code Cache и GPUCache", false, |ui| {
                 if ui.add_enabled(!self.busy, crate::theme::GlassButton::new("Очистить")).clicked() {
                     discord = true;
+                }
+            });
+            action_row(ui, false, "Антивирус ругается на HolyZapret", "Как вернуть файлы из карантина и добавить их в исключения Защитника Windows", false, |ui| {
+                if crate::theme::button(ui, "Инструкция").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(crate::core::antivirus::GUIDE));
+                }
+                if crate::theme::button(ui, "Безопасность Windows").clicked() {
+                    crate::core::antivirus::open_security();
                 }
             });
             action_row(ui, false, "Мастер первой настройки", "Диагностика, подбор и включение защиты за три шага", false, |ui| {
@@ -315,7 +347,10 @@ impl App {
         if remove {
             self.ask_removal();
         }
-        if hosts {
+        if open_hosts {
+            self.open_hosts(ctx);
+        }
+        if update_hosts {
             self.run_hosts(ctx);
         }
         if discord {

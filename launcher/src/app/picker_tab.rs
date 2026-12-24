@@ -918,6 +918,7 @@ impl App {
         }
         out.push(("Хот-спот".into(), self.spot.report()));
         out.push(("Доступ из интернета".into(), crate::core::remote::report_lines()));
+        out.push(("Стрим".into(), crate::core::stream::report_lines(self.paths.as_ref())));
         let devices = crate::core::lanproxy::control::report_lines();
         if !devices.is_empty() {
             out.push(("Раздача: что запрашивают устройства".into(), devices));

@@ -1,3 +1,4 @@
+pub mod antivirus;
 pub mod appcheck;
 pub mod autostart;
 pub mod checks;
@@ -39,6 +40,7 @@ pub mod tgproxy;
 pub mod tgwarp;
 pub mod spotcare;
 pub mod strategy;
+pub mod stream;
 pub mod uninstall;
 pub mod unpack;
 pub mod update;

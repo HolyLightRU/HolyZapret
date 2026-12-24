@@ -80,6 +80,7 @@ pub fn run(paths: &Paths, choice: Choice, stage: impl Fn(&str)) -> Result<Done, 
     super::lanproxy::control::shutdown();
     super::tgproxy::control::stop();
     super::remote::stop();
+    super::stream::stop();
     super::remote::remove_rule();
     let mut foreign = None;
     for name in [service::SERVICE, super::ray::SERVICE] {
@@ -146,6 +147,7 @@ pub fn run(paths: &Paths, choice: Choice, stage: impl Fn(&str)) -> Result<Done, 
     if !errors.is_empty() {
         return Err(errors);
     }
+    super::stream::close();
 
     let mut done = Done { notes, ..Done::default() };
     if choice.settings {

@@ -15,6 +15,7 @@ mod removal_ui;
 mod rules_ui;
 mod share_ui;
 mod spot_ui;
+mod stream_ui;
 mod sites_tab;
 mod tools_tab;
 mod unpack_ui;
@@ -164,6 +165,7 @@ fn health_loop(
             && strategy.is_some()
             && last_auto.is_none_or(|t| t.elapsed() > COOLDOWN)
             && !ui_busy.load(Ordering::Relaxed)
+            && !crate::core::stream::on_air()
             && crate::core::health::idle_secs() >= IDLE;
         if ready && tray::claim() {
             last_auto = Some(std::time::Instant::now());
@@ -632,6 +634,7 @@ impl App {
             let tx = app.tx.clone();
             crate::core::warpauto::spawn(p, move |m| notify(&tx, Lvl::Info, m));
         }
+        crate::core::stream::spawn(app.paths.clone());
         let migrated = crate::core::ray::migrate_fixed_technique();
         if let Some(p) = app.paths.clone() {
             let tx = app.tx.clone();
@@ -1141,7 +1144,7 @@ impl App {
                     }
                 }
                 ui.add_space(10.0);
-                let text_w = (ui.available_width() - 250.0).max(180.0);
+                let text_w = (ui.available_width() - 250.0).max(150.0);
                 ui.vertical(|ui| {
                     ui.set_max_width(text_w);
                     ui.add_space(8.0);
@@ -1276,6 +1279,7 @@ impl App {
         self.hero(ui, ctx);
         ui.add_space(2.0);
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.stream_card(ui, ctx);
             self.problem_card(ui, ctx);
             self.ray_home(ui, ctx);
         });

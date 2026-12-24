@@ -3,9 +3,9 @@ use crate::packet::{self, Tcp};
 use crate::run::Log;
 use crate::windivert::{self, Address, Handle, Lib};
 use crate::tls;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -20,13 +20,22 @@ const MAX_IPS: usize = 256;
 const HELLO_WAIT: Duration = Duration::from_secs(3);
 const SOCKS_WAIT: Duration = Duration::from_secs(5);
 const ANSWER_WAIT: Duration = Duration::from_secs(8);
+const PUMP_WAKE: Duration = Duration::from_secs(2);
+
+struct Conn {
+    ip: IpAddr,
+    port: u16,
+    seen: Instant,
+    held: u64,
+}
 
 pub struct Shared {
     pub proxy: u16,
     listen: AtomicU16,
     ips: Mutex<HashMap<IpAddr, Instant>>,
     version: AtomicU64,
-    conns: Mutex<HashMap<u16, (IpAddr, u16, Instant)>>,
+    conns: Mutex<HashMap<u16, Conn>>,
+    holds: AtomicU64,
     ready: AtomicBool,
     wanted: Mutex<Option<Instant>>,
     pub active: AtomicUsize,
@@ -43,6 +52,7 @@ impl Shared {
             ips: Mutex::new(HashMap::new()),
             version: AtomicU64::new(0),
             conns: Mutex::new(HashMap::new()),
+            holds: AtomicU64::new(0),
             ready: AtomicBool::new(false),
             wanted: Mutex::new(None),
             active: AtomicUsize::new(0),
@@ -105,15 +115,47 @@ impl Shared {
     }
 
     pub fn prune(&self, now: Instant) {
+        let Ok(busy) = self.conns.lock().map(|mut c| {
+            c.retain(|_, v| v.held != 0 || now.saturating_duration_since(v.seen) < CONN_KEEP);
+            c.values().filter(|v| v.held != 0).map(|v| v.ip).collect::<HashSet<IpAddr>>()
+        }) else {
+            return;
+        };
         if let Ok(mut m) = self.ips.lock() {
             let before = m.len();
-            m.retain(|_, t| now.saturating_duration_since(*t) < IP_KEEP);
+            m.retain(|ip, t| busy.contains(ip) || now.saturating_duration_since(*t) < IP_KEEP);
             if m.len() != before {
                 self.version.fetch_add(1, Ordering::SeqCst);
             }
         }
+    }
+
+    fn started(&self, local_port: u16, ip: IpAddr, port: u16, now: Instant) {
         if let Ok(mut c) = self.conns.lock() {
-            c.retain(|_, v| now.saturating_duration_since(v.2) < CONN_KEEP);
+            let fresh = || Conn { ip, port, seen: now, held: 0 };
+            let v = c.entry(local_port).or_insert_with(fresh);
+            if (v.ip, v.port) != (ip, port) {
+                *v = fresh();
+            }
+            v.seen = now;
+        }
+    }
+
+    fn hold(self: &Arc<Self>, local_port: u16) -> Option<Held> {
+        let id = self.holds.fetch_add(1, Ordering::Relaxed) + 1;
+        self.conns.lock().ok()?.get_mut(&local_port)?.held = id;
+        Some(Held { shared: self.clone(), local_port, id })
+    }
+
+    fn let_go(&self, local_port: u16, id: u64, now: Instant) {
+        let ip = self.conns.lock().ok().and_then(|mut c| {
+            let v = c.get_mut(&local_port).filter(|v| v.held == id)?;
+            v.held = 0;
+            v.seen = now;
+            Some(v.ip)
+        });
+        if let Some(ip) = ip {
+            self.touch(ip, now);
         }
     }
 
@@ -126,7 +168,7 @@ impl Shared {
     }
 
     fn conn(&self, local_port: u16) -> Option<(IpAddr, u16)> {
-        self.conns.lock().ok()?.get(&local_port).map(|v| (v.0, v.1))
+        self.conns.lock().ok()?.get(&local_port).map(|v| (v.ip, v.port))
     }
 
     pub fn json(&self, now: Instant) -> String {
@@ -139,6 +181,18 @@ impl Shared {
             self.done.load(Ordering::Relaxed),
             self.answered.load(Ordering::Relaxed)
         )
+    }
+}
+
+struct Held {
+    shared: Arc<Shared>,
+    local_port: u16,
+    id: u64,
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.shared.let_go(self.local_port, self.id, Instant::now());
     }
 }
 
@@ -239,9 +293,7 @@ fn handle_packet(shared: &Shared, h: &Handle, buf: &mut [u8], addr: &Address) {
     let syn = flags & 0x02 != 0 && flags & 0x10 == 0;
     let now = Instant::now();
     if syn && redirect_new(shared, &dst, now) {
-        if let Ok(mut c) = shared.conns.lock() {
-            c.insert(sport, (dst, dport, now));
-        }
+        shared.started(sport, dst, dport, now);
     }
     match shared.conn(sport) {
         Some((ip, port)) if ip == dst && port == dport => {
@@ -310,23 +362,35 @@ fn host_of(first: &[u8], port: u16) -> Option<String> {
     crate::profiles::http_host(first)
 }
 
-fn pump(mut from: TcpStream, mut to: TcpStream) {
+fn readable(s: &TcpStream) -> bool {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{POLLRDNORM, WSAPOLLFD, WSAPoll};
+    let mut p = WSAPOLLFD { fd: s.as_raw_socket() as _, events: POLLRDNORM, revents: 0 };
+    unsafe { WSAPoll(&mut p, 1, PUMP_WAKE.as_millis() as i32) != 0 }
+}
+
+fn pump(mut from: TcpStream, mut to: TcpStream, broken: &AtomicBool) {
     let mut buf = vec![0u8; 32 * 1024];
-    loop {
+    while !broken.load(Ordering::Relaxed) {
+        if !readable(&from) {
+            continue;
+        }
         match from.read(&mut buf) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => {
-                if to.write_all(&buf[..n]).is_err() {
-                    break;
-                }
+            Ok(0) => {
+                let _ = to.shutdown(Shutdown::Write);
+                return;
             }
+            Ok(n) if to.write_all(&buf[..n]).is_ok() => {}
+            _ => broken.store(true, Ordering::Relaxed),
         }
     }
-    let _ = to.shutdown(std::net::Shutdown::Write);
+    let _ = to.shutdown(Shutdown::Both);
+    let _ = from.shutdown(Shutdown::Both);
 }
 
 fn serve<A: Clone + Send + 'static>(shared: Arc<Shared>, engine: Arc<Mutex<Engine<A>>>, mut app: TcpStream, ip: IpAddr, local_port: u16, port: u16, log: Arc<Log>) {
     shared.active.fetch_add(1, Ordering::Relaxed);
+    let _held = shared.hold(local_port);
     let _ = app.set_nodelay(true);
     let _ = app.set_read_timeout(Some(HELLO_WAIT));
     let mut first = vec![0u8; 16 * 1024];
@@ -358,9 +422,11 @@ fn serve<A: Clone + Send + 'static>(shared: Arc<Shared>, engine: Arc<Mutex<Engin
             let _ = app.set_read_timeout(None);
             let _ = s.set_read_timeout(None);
             if let (Ok(a2), Ok(s2)) = (app.try_clone(), s.try_clone()) {
-                let up = std::thread::spawn(move || pump(a2, s2));
-                pump(s, app);
-                let _ = up.join();
+                let broken = AtomicBool::new(false);
+                std::thread::scope(|t| {
+                    t.spawn(|| pump(a2, s2, &broken));
+                    pump(s, app, &broken);
+                });
             }
         }
     }
@@ -477,7 +543,7 @@ pub fn start<A: Clone + Send + 'static>(lib: Lib, priority: i16, shared: Arc<Sha
                     });
                 }
                 if let Some((_, Some(old))) = current.take() {
-                    old.shutter().shutdown();
+                    old.shutter().no_more();
                 }
                 current = Some((version, next));
             }
@@ -552,6 +618,154 @@ mod tests {
         assert!(s.wanted(now) && !s.wanted(now + WANT_HOLD));
         s.prune(now + IP_KEEP);
         assert_eq!(s.ip_count(), 0);
+    }
+
+    const HOUR: Duration = Duration::from_secs(3600);
+
+    fn known(ip: &str) -> (Arc<Shared>, IpAddr, Instant) {
+        let (s, ip, now) = (Shared::new(DEFAULT_PORT, vec![]), ip.parse().unwrap(), Instant::now());
+        s.add_ip(ip, now);
+        (s, ip, now)
+    }
+
+    #[test]
+    fn live_connection_is_kept_for_as_long_as_it_lasts() {
+        let (s, ip, t0) = known("64.233.164.134");
+        s.started(50000, ip, 443, t0);
+        let held = s.hold(50000).unwrap();
+        for h in [1, 5, 24] {
+            s.prune(t0 + HOUR * h);
+            assert!(s.conn(50000) == Some((ip, 443)) && s.has_ip(&ip), "через {h} ч");
+        }
+        s.started(50000, ip, 443, t0 + HOUR * 24);
+        s.prune(t0 + HOUR * 30);
+        assert!(s.conn(50000).is_some(), "повторный SYN не отменяет живое соединение");
+
+        let end = t0 + HOUR * 30;
+        s.let_go(50000, held.id, end);
+        s.prune(end + CONN_KEEP - Duration::from_secs(1));
+        assert!(s.conn(50000).is_some(), "последние пакеты закрытия ещё должны пройти");
+        s.prune(end + CONN_KEEP);
+        assert!(s.conn(50000).is_none() && s.has_ip(&ip), "адрес нужен для быстрого переподключения");
+        s.prune(end + IP_KEEP);
+        assert!(!s.has_ip(&ip));
+    }
+
+    #[test]
+    fn connection_that_was_never_served_is_forgotten() {
+        let (s, ip, t0) = known("64.233.164.134");
+        s.started(50000, ip, 443, t0);
+        s.prune(t0 + CONN_KEEP);
+        assert!(s.conn(50000).is_none() && s.has_ip(&ip));
+        s.prune(t0 + IP_KEEP);
+        assert!(!s.has_ip(&ip));
+        assert!(s.hold(50000).is_none());
+    }
+
+    #[test]
+    fn old_connection_does_not_release_a_new_one_on_the_same_port() {
+        let (s, first, t0) = known("64.233.164.134");
+        let second: IpAddr = "104.16.1.1".parse().unwrap();
+        s.add_ip(second, t0);
+        s.started(50000, first, 443, t0);
+        let old = s.hold(50000).unwrap();
+        s.started(50000, second, 443, t0);
+        let new = s.hold(50000).unwrap();
+        drop(old);
+        s.prune(t0 + HOUR * 5);
+        assert_eq!(s.conn(50000), Some((second, 443)));
+        assert!(s.has_ip(&second) && !s.has_ip(&first));
+        drop(new);
+        s.prune(Instant::now() + CONN_KEEP);
+        assert!(s.conn(50000).is_none());
+    }
+
+    fn fake_proxy(listener: std::net::TcpListener, stubborn: Option<std::sync::mpsc::Receiver<()>>) -> std::thread::JoinHandle<usize> {
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut greet = [0u8; 3];
+            s.read_exact(&mut greet).unwrap();
+            s.write_all(&[5, 0]).unwrap();
+            let mut head = [0u8; 4];
+            s.read_exact(&mut head).unwrap();
+            assert_eq!((head[1], head[3]), (1, 1));
+            let mut addr = [0u8; 6];
+            s.read_exact(&mut addr).unwrap();
+            s.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+            let (mut buf, mut total) = ([0u8; 4096], 0);
+            while let Ok(n) = s.read(&mut buf) {
+                if n == 0 || s.write_all(&buf[..n]).is_err() {
+                    break;
+                }
+                total += n;
+            }
+            if let Some(wait) = stubborn {
+                let _ = wait.recv();
+            }
+            total
+        })
+    }
+
+    fn echo(app: &mut TcpStream, text: &[u8]) {
+        app.write_all(text).unwrap();
+        let mut back = vec![0u8; text.len()];
+        app.read_exact(&mut back).unwrap();
+        assert_eq!(back, text);
+    }
+
+    fn killed(app: TcpStream) {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{LINGER, SO_LINGER, SOL_SOCKET, setsockopt};
+        let l = LINGER { l_onoff: 1, l_linger: 0 };
+        let set = unsafe { setsockopt(app.as_raw_socket() as _, SOL_SOCKET, SO_LINGER, &l as *const LINGER as *const u8, std::mem::size_of::<LINGER>() as i32) };
+        assert_eq!(set, 0);
+    }
+
+    #[test]
+    fn served_connection_holds_its_place_and_frees_it_on_close() {
+        use crate::desync::Config;
+        use crate::flows::Lists;
+        for abrupt in [false, true] {
+            let proxy = crate::ports::tcp(Ipv4Addr::LOCALHOST).unwrap();
+            let s = Shared::new(proxy.local_addr().unwrap().port(), vec![]);
+            let (release, wait) = std::sync::mpsc::channel();
+            let far = fake_proxy(proxy, abrupt.then_some(wait));
+            let front = crate::ports::tcp(Ipv4Addr::LOCALHOST).unwrap();
+            let mut app = TcpStream::connect(front.local_addr().unwrap()).unwrap();
+            app.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+            let (inner, _) = front.accept().unwrap();
+            let port = app.local_addr().unwrap().port();
+            let ip: IpAddr = "64.233.164.134".parse().unwrap();
+            let t0 = Instant::now();
+            s.add_ip(ip, t0);
+            s.started(port, ip, 443, t0);
+            let engine: Arc<Mutex<Engine<u8>>> = Arc::new(Mutex::new(Engine::new(Config::general(vec![0; 681]).unwrap(), Lists::default(), Box::new(|_| {}))));
+            let worker = {
+                let (s, engine) = (s.clone(), engine.clone());
+                std::thread::spawn(move || serve(s, engine, inner, ip, port, 443, Arc::new(Log::open(None))))
+            };
+            echo(&mut app, b"first");
+            s.prune(t0 + HOUR * 5);
+            assert!(s.conn(port).is_some() && s.has_ip(&ip));
+            assert_eq!(s.active.load(Ordering::Relaxed), 1);
+            echo(&mut app, b"five hours later");
+            if abrupt {
+                killed(app);
+            } else {
+                drop(app);
+            }
+            let until = Instant::now() + Duration::from_secs(5);
+            while !worker.is_finished() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            assert!(worker.is_finished(), "сервер молчит, но программы уже нет: ждать нечего");
+            worker.join().unwrap();
+            let _ = release.send(());
+            assert_eq!(far.join().unwrap(), 21);
+            assert_eq!(s.active.load(Ordering::Relaxed), 0);
+            s.prune(Instant::now() + CONN_KEEP);
+            assert!(s.conn(port).is_none());
+        }
     }
 
     #[test]

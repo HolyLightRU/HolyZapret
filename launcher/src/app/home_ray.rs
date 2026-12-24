@@ -421,12 +421,27 @@ impl App {
     pub(super) fn install_general(&mut self, ctx: &egui::Context) {
         match self.ray_current() {
             Some(s) => self.install_strategy(ctx, s),
-            None => self.toast(ctx, crate::log::Lvl::Err, "Нет файла bin\\RayOfLight.exe: скачайте HolyZapret заново"),
+            None => self.toast(ctx, crate::log::Lvl::Err, crate::core::antivirus::MISSING),
         }
     }
 
     pub(super) fn ray_home(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ctx.request_repaint_after(Duration::from_secs(2));
+        if self.paths.as_ref().is_some_and(|p| ray::exe(p).is_none()) {
+            theme::card(ui, |ui| {
+                ui.add(egui::Label::new(RichText::new("Нет файла bin\\RayOfLight.exe, без него обход не работает").font(theme::semibold(15.0)).color(RED)).wrap());
+                ui.add(egui::Label::new(muted("Скорее всего, его удалил антивирус: Защитник Windows иногда ошибочно принимает HolyZapret за вирус. Код программы открыт на GitHub. Откройте «Безопасность Windows» → «Журнал защиты», найдите запись про HolyZapret и выберите «Восстановить». Если не хотите восстанавливать файл, скачайте HolyZapret заново")).wrap());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    if ui.add(theme::Primary("Открыть Безопасность Windows".into())).clicked() {
+                        crate::core::antivirus::open_security();
+                    }
+                    if theme::button(ui, "Подробная инструкция").clicked() {
+                        ctx.open_url(egui::OpenUrl::new_tab(crate::core::antivirus::GUIDE));
+                    }
+                });
+            });
+        }
         let installed = self.status.as_ref().is_some_and(|s| s.service != crate::core::service::ServiceState::NotInstalled && s.foreign_dir().is_none());
         let strategy_ok = self.ray_strategy_ok();
         let mut fix = false;

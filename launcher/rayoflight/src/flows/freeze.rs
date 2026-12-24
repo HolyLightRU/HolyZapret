@@ -12,6 +12,7 @@ pub const FREEZE_RESEND: Duration = Duration::from_secs(2);
 pub const FREEZE_KEEP: Duration = Duration::from_secs(30 * 60);
 pub const FREEZE_TO_WARP: u32 = 2;
 pub const LATE_HI: u32 = 256 * 1024;
+pub const UPLOAD_MIN: u64 = 64 * 1024;
 const LATE_NOTES: u32 = 64;
 const MAX_FROZEN: usize = 512;
 const MAX_IPS: usize = 16;
@@ -25,10 +26,15 @@ pub struct Watch {
     rcv: Option<u32>,
     since: Instant,
     next_seq: u32,
+    sent: u64,
     resend_from: Option<Instant>,
     name: Option<&'static str>,
     opened: Instant,
     proven: bool,
+}
+
+pub(super) fn is_upload(sent: u64, received: u32) -> bool {
+    sent >= UPLOAD_MIN && sent > received as u64
 }
 
 impl Watch {
@@ -77,7 +83,7 @@ impl<A: Clone> Engine<A> {
         }
         let Some(h) = host else { return };
         if let Some(f) = self.flows.get_mut(key) {
-            f.watch = Some(Watch { host: h.clone(), tech, id, dst, rcv: None, since: now, next_seq, resend_from: None, name, opened: now, proven: false });
+            f.watch = Some(Watch { host: h.clone(), tech, id, dst, rcv: None, since: now, next_seq, sent: 0, resend_from: None, name, opened: now, proven: false });
         }
     }
 
@@ -94,13 +100,14 @@ impl<A: Clone> Engine<A> {
         }
         let Some(f) = self.flows.get_mut(key) else { return };
         let Some(w) = f.watch.as_mut() else { return };
-        if rcv > LATE_HI {
+        if rcv > LATE_HI && !is_upload(w.sent, rcv) {
             f.watch = None;
             return;
         }
         let end = seq.wrapping_add(len);
         let resent = (end.wrapping_sub(w.next_seq) as i32) <= 0;
         if !resent {
+            w.sent += end.wrapping_sub(w.next_seq) as u64;
             w.next_seq = end;
             w.resend_from = None;
         }
@@ -114,10 +121,13 @@ impl<A: Clone> Engine<A> {
             return;
         }
         let first = *w.resend_from.get_or_insert(now);
-        if rcv < FREEZE_LO || now.saturating_duration_since(w.since) < FREEZE_STALL || now.saturating_duration_since(first) < FREEZE_RESEND {
+        let upload = is_upload(w.sent, rcv);
+        if (rcv < FREEZE_LO && !upload) || now.saturating_duration_since(w.since) < FREEZE_STALL || now.saturating_duration_since(first) < FREEZE_RESEND {
             return;
         }
+        let lost = w.next_seq.wrapping_sub(seq) as u64;
         match f.watch.take() {
+            Some(w) if upload => self.stopped_upload(w, lost, first),
             Some(w) if w.late() => self.stopped_late(w, rcv),
             Some(w) => self.froze(key, w, rcv, now),
             None => {}
@@ -125,12 +135,23 @@ impl<A: Clone> Engine<A> {
     }
 
     fn stopped_late(&mut self, w: Watch, rcv: u32) {
+        self.note_stop(&w, "поздняя остановка", format!("сервер замолчал после {} КБ", rcv / 1024));
+    }
+
+    fn stopped_upload(&mut self, w: Watch, lost: u64, at: Instant) {
+        let kb = w.sent.saturating_sub(lost) / 1024;
+        let volume = if kb < 1024 { format!("{kb} КБ") } else { format!("{} МБ", kb / 1024) };
+        let secs = at.saturating_duration_since(w.opened).as_secs();
+        self.note_stop(&w, "остановка отправки", format!("сервер принял {volume} за {secs} с и замолчал"));
+    }
+
+    fn note_stop(&mut self, w: &Watch, what: &str, how: String) {
         if self.late_notes >= LATE_NOTES || self.notes.len() >= 1000 {
             return;
         }
         self.late_notes += 1;
         let name = w.name.map(|n| format!(", имя в фейке {n}")).unwrap_or_default();
-        self.notes.push(format!("поздняя остановка (только запись): {} ({}) — сервер замолчал после {} КБ, приём {}{name}", w.host, w.dst, rcv / 1024, w.tech));
+        self.notes.push(format!("{what} (только запись): {} ({}) — {how}, приём {}{name}", w.host, w.dst, w.tech));
     }
 
     fn froze(&mut self, key: &Key, w: Watch, rcv: u32, now: Instant) {

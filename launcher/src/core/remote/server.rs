@@ -504,7 +504,7 @@ mod tests {
     const PSK: [u8; KEY] = [3u8; KEY];
 
     fn echo() -> (u16, Dial) {
-        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let l = rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).unwrap();
         let port = l.local_addr().unwrap().port();
         std::thread::spawn(move || {
             for s in l.incoming().flatten() {
@@ -529,6 +529,11 @@ mod tests {
         (port, dial)
     }
 
+    fn open(dial: Dial) -> Handle {
+        let spare = || Some(rayoflight::ports::tcp(std::net::Ipv4Addr::LOCALHOST).ok()?.local_addr().ok()?.port());
+        (0..20).find_map(|_| start("127.0.0.1", spare()?, PSK, dial.clone()).ok()).unwrap()
+    }
+
     fn read_some(s: &mut std::net::TcpStream, want: usize) -> Vec<u8> {
         use std::io::Read;
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -547,7 +552,7 @@ mod tests {
     fn phone_reaches_a_site_through_the_encrypted_tunnel() {
         use std::io::Write;
         let (_, dial) = echo();
-        let h = start("127.0.0.1", 0, PSK, dial).unwrap();
+        let h = open(dial);
         let mut s = std::net::TcpStream::connect(("127.0.0.1", h.port)).unwrap();
         let (mut wire, mut c) = client::hello(&PSK, [1; 16], "echo.test", 443, 0, b"hello ", ss::unix_now());
         wire.extend(client::chunk(&mut c, b"world"));
@@ -563,7 +568,7 @@ mod tests {
     fn wrong_key_gets_no_answer_and_repeated_tries_are_cut_off() {
         use std::io::Write;
         let (_, dial) = echo();
-        let h = start("127.0.0.1", 0, PSK, dial).unwrap();
+        let h = open(dial);
         for i in 0..STRIKES as u8 + 2 {
             let Ok(mut s) = std::net::TcpStream::connect(("127.0.0.1", h.port)) else { continue };
             let (wire, _) = client::hello(&[7; KEY], [i; 16], "echo.test", 443, 0, b"x", ss::unix_now());
@@ -581,7 +586,7 @@ mod tests {
 
     #[test]
     fn datagrams_reach_a_server_and_answers_come_back() {
-        let mirror = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mirror = rayoflight::ports::udp(std::net::Ipv4Addr::LOCALHOST).unwrap();
         let echo_port = mirror.local_addr().unwrap().port();
         std::thread::spawn(move || {
             let mut buf = [0u8; 2048];
@@ -590,8 +595,8 @@ mod tests {
             }
         });
         let (_, dial) = echo();
-        let h = start("127.0.0.1", 0, PSK, dial).unwrap();
-        let phone = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let h = open(dial);
+        let phone = rayoflight::ports::udp(std::net::Ipv4Addr::LOCALHOST).unwrap();
         phone.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
         let mut buf = [0u8; 4096];
         for (id, text) in [(0u64, &b"ping"[..]), (1, b"again")] {
@@ -614,7 +619,7 @@ mod tests {
     fn own_probe_is_recognised_and_does_not_count_as_a_stranger() {
         use std::io::Write;
         let (_, dial) = echo();
-        let h = start("127.0.0.1", 0, PSK, dial).unwrap();
+        let h = open(dial);
         let token = [42u8; PROBE];
         h.stats.expect_probe(token);
         let mut s = std::net::TcpStream::connect(("127.0.0.1", h.port)).unwrap();
@@ -635,7 +640,7 @@ mod tests {
     fn many_cut_connections_look_like_a_whitelist_until_one_gets_through() {
         use std::io::Write;
         let (_, dial) = echo();
-        let h = start("127.0.0.1", 0, PSK, dial).unwrap();
+        let h = open(dial);
         for _ in 0..EARLY_SIGN {
             let s = std::net::TcpStream::connect(("127.0.0.1", h.port)).unwrap();
             drop(s);

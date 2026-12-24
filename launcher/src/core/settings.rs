@@ -231,6 +231,37 @@ pub fn set_report_place(isp: &str, city: &str) {
     }
 }
 
+pub fn stream_mode() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_none_or(|k| read(&k, "StreamMode", true))
+}
+
+pub fn set_stream_mode(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("StreamMode", &(on as u32));
+    }
+}
+
+pub fn stream_hide() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_none_or(|k| read(&k, "StreamHide", true))
+}
+
+pub fn set_stream_hide(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("StreamHide", &(on as u32));
+    }
+}
+
+pub fn stream_rate() -> u32 {
+    let rates = super::stream::check::RATES;
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().and_then(|k| k.get_value::<u32, _>("StreamRate").ok()).filter(|v| rates.contains(v)).unwrap_or(rates[1])
+}
+
+pub fn set_stream_rate(mbit: u32) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("StreamRate", &mbit);
+    }
+}
+
 pub fn warn_on_quit() -> bool {
     RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_none_or(|k| read(&k, "WarnOnQuit", true))
 }

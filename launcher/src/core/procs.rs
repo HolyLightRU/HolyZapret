@@ -16,7 +16,7 @@ pub struct Proc {
     pub path: Option<PathBuf>,
 }
 
-fn image_path(pid: u32) -> Option<PathBuf> {
+pub fn image_path(pid: u32) -> Option<PathBuf> {
     unsafe {
         let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if h.is_null() {

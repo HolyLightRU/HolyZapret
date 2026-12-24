@@ -362,7 +362,7 @@ impl App {
                         super::result_msg(tx, crate::core::service::install(p, &s), "Не удалось установить службу");
                     });
                 }
-                None => self.toast(ctx, Lvl::Err, "Нет файла bin\\RayOfLight.exe: скачайте HolyZapret заново"),
+                None => self.toast(ctx, Lvl::Err, crate::core::antivirus::MISSING),
             }
         }
     }

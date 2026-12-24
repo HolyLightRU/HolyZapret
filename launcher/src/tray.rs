@@ -126,11 +126,20 @@ pub fn window_visible() -> bool {
 }
 
 pub fn notify(title: &str, text: &str) {
-    balloon(title, text, windows_sys::Win32::UI::Shell::NIIF_WARNING);
+    if !crate::core::stream::hold(title, text, true) {
+        show_notice(title, text, true);
+    }
 }
 
 pub fn inform(title: &str, text: &str) {
-    balloon(title, text, windows_sys::Win32::UI::Shell::NIIF_INFO);
+    if !crate::core::stream::hold(title, text, false) {
+        show_notice(title, text, false);
+    }
+}
+
+pub fn show_notice(title: &str, text: &str, warn: bool) {
+    use windows_sys::Win32::UI::Shell::{NIIF_INFO, NIIF_WARNING};
+    balloon(title, text, if warn { NIIF_WARNING } else { NIIF_INFO });
 }
 
 fn balloon(title: &str, text: &str, kind: u32) {
@@ -191,6 +200,7 @@ pub fn exit() -> ! {
     crate::core::spotcare::before_exit();
     crate::core::warpauto::on_exit();
     crate::core::remote::stop();
+    crate::core::stream::stop();
     crate::core::uninstall::before_exit();
     clear_notice();
     std::process::exit(0)
@@ -446,7 +456,7 @@ fn toggle(paths: Paths) {
                         Err(e) => report(false, format!("Из трея: ошибка установки: {e}")),
                     },
                     None => {
-                        report(false, "Нет файла bin\\RayOfLight.exe: откройте HolyZapret и скачайте его заново");
+                        report(false, crate::core::antivirus::SHORT);
                         show_window();
                     }
                 }

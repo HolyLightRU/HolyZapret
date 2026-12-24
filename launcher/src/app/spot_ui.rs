@@ -562,7 +562,7 @@ impl App {
         settings::set_ray_hotspot(true);
         self.spot.live_at = None;
         match (f, self.ray_current()) {
-            (_, None) => self.toast(ctx, Lvl::Err, "Нет файла bin\\RayOfLight.exe: скачайте HolyZapret заново"),
+            (_, None) => self.toast(ctx, Lvl::Err, crate::core::antivirus::MISSING),
             (Fix::Allow, Some(_)) => self.apply_to_service(ctx, "Обход для хот-спота включён".into()),
             (Fix::Protect | Fix::Here, Some(s)) => self.spawn(ctx, move |p, tx| {
                 super::result_msg(tx, service::install(p, &s), "Не удалось включить защиту");

@@ -1849,6 +1849,118 @@ fn normal_download_and_lost_packet_are_not_a_freeze() {
     assert_eq!(e.stats.answered, 3);
 }
 
+const INGEST: &str = "a.rtmps.youtube.com";
+
+fn stream_second(e: &mut Engine<u8>, tpl: &[u8], port: u16, seq: &mut u32, received: u32, at: Instant) {
+    for _ in 0..750 {
+        e.handle(&client_data(tpl, port, *seq, received, &[0x5a; 1400]), 0, at);
+        *seq = seq.wrapping_add(1400);
+    }
+}
+
+fn outage(e: &mut Engine<u8>, tpl: &[u8], port: u16, unanswered: u32, received: u32, at: Instant) {
+    for ms in [300u64, 900, 2100, 4500] {
+        e.handle(&client_data(tpl, port, unanswered, received, &[0x5a; 1400]), 0, at + Duration::from_millis(ms));
+    }
+}
+
+#[test]
+fn network_outage_during_a_stream_is_not_a_freeze() {
+    use crate::flows::{FREEZE_HI, FREEZE_LO};
+    use crate::warp::Shared;
+    let tpl = template(true);
+    let mut e = engine("youtube.com", "").with_mode(Mode::parse("adaptive").unwrap()).with_warp(Shared::new(40000, vec![]));
+    e.track = true;
+    e.dns_alt = true;
+    let mut t = Instant::now();
+    for port in [50080u16, 50081, 50082] {
+        let mut seq = answered_flow(&mut e, &tpl, port, INGEST, t);
+        let mut received = 8600;
+        for _ in 0..40 {
+            t += Duration::from_secs(1);
+            received += 209;
+            stream_second(&mut e, &tpl, port, &mut seq, received, t);
+        }
+        assert!((FREEZE_LO..FREEZE_HI).contains(&received), "{received}");
+        outage(&mut e, &tpl, port, seq.wrapping_sub(1400), received, t);
+        t += Duration::from_secs(10);
+    }
+    assert_eq!((e.stats.answered, e.stats.frozen, e.stats.silent), (3, 0, 0));
+    assert!(!e.is_frozen(INGEST) && !e.take_flush() && e.avoid(INGEST, t).is_empty());
+    assert_eq!(e.memory_of(INGEST).map(|(t, m)| (t, m.ok, m.fails)), Some(("general", 3, 0)));
+    let notes: Vec<&String> = e.notes.iter().filter(|n| n.contains("остановка") || n.contains("заморозка")).collect();
+    assert_eq!(notes.len(), 3, "{notes:?}");
+    assert!(notes.iter().all(|n| n.starts_with("остановка отправки (только запись): a.rtmps.youtube.com") && n.contains("принял 40 МБ за 40 с и замолчал") && n.contains("приём general")), "{notes:?}");
+}
+
+#[test]
+fn stopped_upload_is_written_down_at_any_moment() {
+    let tpl = template(true);
+    for received in [9000u32, 20 * 1024, 100 * 1024, 300 * 1024] {
+        let mut e = engine("youtube.com", "").with_mode(Mode::parse("adaptive").unwrap());
+        let mut t = Instant::now();
+        let mut seq = answered_flow(&mut e, &tpl, 50083, INGEST, t);
+        for so_far in [8600, received] {
+            t += Duration::from_secs(1);
+            stream_second(&mut e, &tpl, 50083, &mut seq, so_far, t);
+        }
+        outage(&mut e, &tpl, 50083, seq.wrapping_sub(1400 * 700), received, t);
+        assert_eq!(e.stats.frozen, 0);
+        assert_eq!(e.notes.iter().filter(|n| n.starts_with("остановка отправки") && n.contains("принял 1 МБ за 2 с")).count(), 1, "{received}: {:?}", e.notes);
+    }
+}
+
+#[test]
+fn stop_is_named_by_who_was_sending() {
+    let tpl = template(true);
+    for (requests, received, frozen, note) in [(28u32, 17u32, 1, "заморозка"), (100, 17, 0, "остановка отправки"), (100, 200, 0, "поздняя остановка"), (100, 300, 0, "")] {
+        let mut e = engine("rbxcdn.com", "").with_mode(Mode::parse("adaptive").unwrap());
+        let t = Instant::now();
+        let mut seq = answered_flow(&mut e, &tpl, 50084, "tr.rbxcdn.com", t);
+        for i in 0..=requests {
+            let so_far = if i < requests { 5 } else { received };
+            e.handle(&client_data(&tpl, 50084, seq, so_far * 1024, &[0x47; 1400]), 0, t);
+            seq = seq.wrapping_add(1400);
+        }
+        outage(&mut e, &tpl, 50084, seq.wrapping_sub(1400), received * 1024, t);
+        assert_eq!(e.stats.frozen, frozen, "запросов {requests}, получено {received} КБ");
+        assert_eq!(e.notes.len(), !note.is_empty() as usize, "запросов {requests}, получено {received} КБ: {:?}", e.notes);
+        assert!(e.notes.iter().all(|n| n.starts_with(note)), "запросов {requests}, получено {received} КБ: {:?}", e.notes);
+    }
+}
+
+#[test]
+fn outage_does_not_blame_a_stream_without_bypass() {
+    let tpl = template(true);
+    let mut e = engine("youtube.com", "").with_mode(Mode::parse("adaptive").unwrap());
+    assert_eq!(e.load_memory("a.rtmps.youtube.com\tnone\t0\t0\n"), 1);
+    let mut t = Instant::now();
+    for (port, closed) in [(50085u16, false), (50086, true), (50087, false)] {
+        let h = hello(INGEST, 0);
+        e.handle(&with_port(&syn(&tpl), port), 0, t);
+        e.observe(&with_port_in(&syn_ack(&tpl, 52), port), t);
+        assert_eq!(e.handle(&with_port(&seg(&tpl, 1000, 1, &h), port), 0, t), Action::Pass);
+        e.observe(&with_port_in(&reply(&tpl, 0x18, &server_hello()), port), t);
+        let mut seq = 1000 + h.len() as u32;
+        for _ in 0..5 {
+            t += Duration::from_secs(1);
+            stream_second(&mut e, &tpl, port, &mut seq, 9000, t);
+        }
+        if closed {
+            let mut fin = client_data(&tpl, port, seq, 9000, b"");
+            let ihl = ((fin[0] & 0x0f) as usize) * 4;
+            fin[ihl + 13] = 0x11;
+            packet::fix_checksums(&mut fin);
+            e.handle(&fin, 0, t + Duration::from_secs(2));
+        } else {
+            outage(&mut e, &tpl, port, seq.wrapping_sub(1400), 9000, t);
+        }
+        t += Duration::from_secs(10);
+    }
+    assert_eq!((e.stats.answered, e.stats.silent), (3, 0));
+    assert_eq!(e.memory_of(INGEST).map(|(t, m)| (t, m.fails)), Some(("none", 0)));
+}
+
 #[test]
 fn warp_step_resets_once_then_settles_through_proxy() {
     use crate::warp::Shared;

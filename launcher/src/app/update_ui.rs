@@ -171,7 +171,7 @@ pub(super) fn update_loop(
         }
         let fresh = found.as_ref().filter(|r| newer(&p, r) && settings::test_updates() == test);
         if let Some(rel) = fresh {
-            if !crate::tray::window_visible() && crate::core::settings::notified_version().as_deref() != Some(rel.version.as_str()) {
+            if !crate::tray::window_visible() && !crate::core::stream::on_air() && crate::core::settings::notified_version().as_deref() != Some(rel.version.as_str()) {
                 crate::core::settings::set_notified_version(&rel.version);
                 let text = if auto.load(Ordering::Relaxed) {
                     "Обновлю сам, когда компьютером не будут пользоваться"
@@ -186,6 +186,7 @@ pub(super) fn update_loop(
             && auto.load(Ordering::Relaxed)
             && !crate::tray::window_visible()
             && !ui_busy.load(Ordering::Relaxed)
+            && !crate::core::stream::on_air()
             && wait_until.is_none_or(|t| Instant::now() >= t)
             && crate::core::health::idle_secs() >= IDLE;
         if let Some(rel) = fresh.filter(|_| ready).cloned() {

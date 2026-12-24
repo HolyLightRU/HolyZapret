@@ -103,6 +103,9 @@ pub mod icon {
     pub const ERROR: &str = "\u{E783}";
     pub const INFO: &str = "\u{E946}";
     pub const TELEGRAM: &str = "tg-plane";
+    pub const STREAM: &str = "stream";
+    pub const EYE: &str = "eye";
+    pub const EYE_OFF: &str = "eye-off";
     pub const PHONE: &str = "\u{E8EA}";
     pub const DEVICES: &str = "\u{E772}";
     pub const TV: &str = "\u{E7F4}";
@@ -113,13 +116,33 @@ pub mod icon {
 }
 
 pub fn paint_icon(painter: &egui::Painter, center: egui::Pos2, glyph: &str, size: f32, color: Color32) {
-    if glyph != icon::TELEGRAM {
-        painter.text(center, egui::Align2::CENTER_CENTER, glyph, icon_font(size), color);
-        return;
-    }
     let s = size * 0.5;
     let p = |x: f32, y: f32| center + Vec2::new(x * s, y * s);
     let stroke = Stroke::new((size / 11.0).max(1.2), color);
+    match glyph {
+        icon::TELEGRAM => {}
+        icon::STREAM => {
+            painter.circle_filled(center, s * 0.2, color);
+            for (r, side) in [(0.56, 0.0), (0.56, std::f32::consts::PI), (1.0, 0.0), (1.0, std::f32::consts::PI)] {
+                let arc = (-8..=8).map(|i| center + Vec2::angled(side + i as f32 * 0.1) * (s * r)).collect();
+                painter.add(egui::Shape::line(arc, stroke));
+            }
+            return;
+        }
+        icon::EYE | icon::EYE_OFF => {
+            let lid = |k: f32| (0..=16).map(move |i| i as f32 / 8.0 - 1.0).map(move |x| p(x, k * (1.0 - x * x)));
+            painter.add(egui::Shape::closed_line(lid(-0.62).chain(lid(0.62).rev().skip(1).take(15)).collect(), stroke));
+            painter.circle_stroke(center, s * 0.28, stroke);
+            if glyph == icon::EYE_OFF {
+                painter.line_segment([p(-0.78, -0.82), p(0.78, 0.82)], stroke);
+            }
+            return;
+        }
+        _ => {
+            painter.text(center, egui::Align2::CENTER_CENTER, glyph, icon_font(size), color);
+            return;
+        }
+    }
     let body = vec![p(-0.95, 0.02), p(0.92, -0.74), p(0.6, 0.78), p(0.02, 0.36)];
     painter.add(egui::Shape::closed_line(body, stroke));
     painter.line_segment([p(0.02, 0.36), p(0.62, -0.42)], stroke);

@@ -318,7 +318,7 @@ impl App {
             .or_else(|| self.strategies.iter().position(|s| s.id == crate::core::ray::DEFAULT_ID));
         let Some(idx) = target else {
             Self::step_header(ui, "Включение", "");
-            banner(ui, RED, theme::icon::ERROR, "Нет файла bin\\RayOfLight.exe", "Скачайте HolyZapret заново.");
+            banner(ui, RED, theme::icon::ERROR, "Нет файла bin\\RayOfLight.exe", "Скорее всего, его удалил антивирус. Как вернуть файл, написано на главной.");
             return;
         };
         let s = self.strategies[idx].clone();

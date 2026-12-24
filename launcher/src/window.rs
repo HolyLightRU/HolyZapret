@@ -123,6 +123,27 @@ fn plain_window(hwnd: isize) {
     }
 }
 
+unsafe extern "system" fn shield_one(h: windows_sys::Win32::Foundation::HWND, hide: isize) -> i32 {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE, WDA_MONITOR, WDA_NONE};
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(h, &mut pid);
+        if pid != std::process::id() {
+            return 1;
+        }
+        if hide == 0 {
+            SetWindowDisplayAffinity(h, WDA_NONE);
+        } else if SetWindowDisplayAffinity(h, WDA_EXCLUDEFROMCAPTURE) == 0 {
+            SetWindowDisplayAffinity(h, WDA_MONITOR);
+        }
+    }
+    1
+}
+
+pub fn shield(hide: bool) {
+    unsafe { windows_sys::Win32::UI::WindowsAndMessaging::EnumWindows(Some(shield_one), hide as isize) };
+}
+
 pub fn popup_backdrop(hwnd: isize) {
     if legacy() {
         return;
