@@ -634,6 +634,10 @@ impl App {
             let tx = app.tx.clone();
             crate::core::warpauto::spawn(p, move |m| notify(&tx, Lvl::Info, m));
         }
+        if let Some(p) = app.paths.clone() {
+            let tx = app.tx.clone();
+            crate::core::warpgate::spawn(p, move |m| notify(&tx, Lvl::Info, m));
+        }
         crate::core::stream::spawn(app.paths.clone());
         let migrated = crate::core::ray::migrate_fixed_technique();
         if let Some(p) = app.paths.clone() {

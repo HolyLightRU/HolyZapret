@@ -43,6 +43,7 @@ pub struct Args {
     pub memory: Option<PathBuf>,
     pub forward_watch: bool,
     pub forward: bool,
+    pub forward_warp: bool,
     pub hotspot: bool,
     pub warp: Option<u16>,
     pub warp_force: Vec<String>,
@@ -74,6 +75,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
     let mut dns = false;
     let mut video = None;
     let mut forward = false;
+    let mut forward_warp = false;
     let mut hotspot = false;
     let mut warp = None;
     let mut warp_force = Vec::new();
@@ -97,6 +99,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             "--dry-run" => dry_run = true,
             "--forward-watch" => forward_watch = true,
             "--forward" => forward = true,
+            "--forward-warp" => forward_warp = true,
             "--hotspot" => hotspot = true,
             "--warp" => warp = Some(value()?.parse().map_err(|_| "--warp должен быть номером порта прокси WARP".to_string())?),
             "--warp-force" => warp_force.push(value()?),
@@ -143,7 +146,7 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String
             other => return Err(format!("неизвестный параметр {other}")),
         }
     }
-    Ok(Args { bin: bin.ok_or("не указан --bin")?, lists: lists.ok_or("не указан --lists")?, priority, log, dry_run, app_all, app_skip, verbose, follow, service, live, live_ms, quic, autolist, own, game_tcp, game_udp, experiment, memory, forward_watch, forward, hotspot, warp, warp_force, dns, video })
+    Ok(Args { bin: bin.ok_or("не указан --bin")?, lists: lists.ok_or("не указан --lists")?, priority, log, dry_run, app_all, app_skip, verbose, follow, service, live, live_ms, quic, autolist, own, game_tcp, game_udp, experiment, memory, forward_watch, forward, forward_warp, hotspot, warp, warp_force, dns, video })
 }
 
 pub fn config_path(args: &[String]) -> Option<PathBuf> {
@@ -317,7 +320,7 @@ fn local_filter(what: &str) -> String {
 
 pub const QUIC_FAKE: &str = "quic_initial_www_google_com.bin";
 
-fn local_parts() -> (String, String) {
+pub fn local_parts() -> (String, String) {
     let v4 = [
         ("0.0.0.0", "0.255.255.255"),
         ("10.0.0.0", "10.255.255.255"),
@@ -799,6 +802,9 @@ fn run_logged(args: &Args, log: &Arc<Log>, config: Option<&(PathBuf, String)>) -
         if args.forward {
             lib.check(&forward_filter(args.quic.is_some(), &args.own, &args.game_tcp, &args.game_udp), windivert::LAYER_NETWORK_FORWARD)?;
             lib.check(crate::watch::REDIRECT_FILTER, windivert::LAYER_NETWORK)?;
+            if args.forward_warp {
+                crate::relay::check(&lib)?;
+            }
             log.line("шлюз: фильтры в порядке");
         }
         if args.hotspot {
@@ -1053,6 +1059,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     } else {
         None
     };
+    let relay = (args.forward && args.forward_warp).then(|| crate::relay::start(lib, args.priority, &ended, log));
     let hotspot = args.hotspot.then(|| crate::hotspot::start(args, lib, cfg.clone(), quic.clone(), &ended, log));
     let mut sides: Vec<Arc<dyn Side>> = Vec::new();
     if let Some(g) = &gateway {
@@ -1231,6 +1238,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     let ticker = {
         let meter = meter.clone();
         let (sides, has_gateway, spot) = (sides.clone(), gateway.is_some(), hotspot.clone());
+        let relay = relay.as_ref().map(|(r, _)| r.clone());
         let warp_live = warp.clone();
         let (ws, qwatch) = (ws.clone(), qwatch.clone());
         let video_file = video_file.clone();
@@ -1358,7 +1366,7 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
                         act.load(load.0, load.1, now);
                         let json = live_json(&stats, flows, &crate::gateway::merge(&recent, extra), true, mode, has_gateway);
                         let warp_json = warp_live.as_ref().map(|w| w.json(now)).unwrap_or_default();
-                        write_live(p, &crate::activity::with_extra(&json, &(act.json() + &warp_json + &spot.as_ref().map(|s| s.json()).unwrap_or_default() + &qwatch.as_ref().map(|w| w.json()).unwrap_or_default())));
+                        write_live(p, &crate::activity::with_extra(&json, &(act.json() + &warp_json + &spot.as_ref().map(|s| s.json()).unwrap_or_default() + &relay.as_ref().map(|r| r.json()).unwrap_or_default() + &qwatch.as_ref().map(|w| w.json()).unwrap_or_default())));
                     }
                 }
                 let mut keep = false;
@@ -1541,6 +1549,9 @@ fn session(args: &Args, lib: &windivert::Lib, cfg: Config, quic: Option<QuicCfg>
     }
     let rest = engine.lock().map(|mut e| e.drain()).unwrap_or_default();
     deliver(&h, log, rest);
+    if let Some((_, t)) = relay {
+        let _ = t.join();
+    }
     for s in &sides {
         s.finish(log);
     }
@@ -1592,7 +1603,7 @@ mod tests {
         let a = parse_args(s(&["--bin", "C:\\hz\\bin", "--lists=C:\\hz\\exp-list", "--dry-run"])).unwrap();
         assert_eq!(
             a,
-            Args { bin: "C:\\hz\\bin".into(), lists: "C:\\hz\\exp-list".into(), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None }
+            Args { bin: "C:\\hz\\bin".into(), lists: "C:\\hz\\exp-list".into(), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, forward_warp: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None }
         );
         assert_eq!(parse_args(s(&["--bin", "b", "--lists", "l", "--video", "WS2"])).unwrap().video.as_deref(), Some("ws2"));
         assert!(parse_args(s(&["--bin", "b", "--lists", "l", "--video", "general"])).is_err());
@@ -1732,9 +1743,9 @@ mod tests {
     #[test]
     fn dry_run_checks_files() {
         let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let base = Args { bin: root.join("bin"), lists: root.join("exp-list"), priority: -100, log: None, dry_run: true, app_all: vec!["curl".into()], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
+        let base = Args { bin: root.join("bin"), lists: root.join("exp-list"), priority: -100, log: None, dry_run: true, app_all: vec!["curl".into()], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, forward_warp: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
         assert_eq!(run(base), Ok(()));
-        let a = Args { bin: root.join("bin"), lists: root.join("нет-такой-папки"), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
+        let a = Args { bin: root.join("bin"), lists: root.join("нет-такой-папки"), priority: -100, log: None, dry_run: true, app_all: vec![], app_skip: vec![], verbose: false, follow: None, service: false, live: None, live_ms: 2000, quic: None, autolist: None, own: Own::default(), game_tcp: Ports::default(), game_udp: Ports::default(), experiment: "general".into(), memory: None, forward_watch: false, forward: false, forward_warp: false, hotspot: false, warp: None, warp_force: vec![], dns: false, video: None };
         assert!(run(a).unwrap_err().contains("list-general.txt"));
         let games = Args {
             bin: root.join("bin"),
@@ -1758,6 +1769,7 @@ mod tests {
             memory: None,
             forward_watch: false,
             forward: true,
+            forward_warp: true,
             hotspot: true,
             warp: Some(40000),
             warp_force: vec![],

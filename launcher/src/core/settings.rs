@@ -144,6 +144,29 @@ pub fn ray_gateway() -> bool {
     RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_some_and(|k| read(&k, "RayGateway", false))
 }
 
+pub fn ray_gateway_warp() -> bool {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_some_and(|k| read(&k, "RayGatewayWarp", false))
+}
+
+pub fn set_ray_gateway_warp(on: bool) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = k.set_value("RayGatewayWarp", &(on as u32));
+    }
+}
+
+pub fn warp_gate() -> Option<String> {
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok()?.get_value::<String, _>("WarpGate").ok().filter(|v| !v.is_empty())
+}
+
+pub fn set_warp_gate(state: Option<&str>) {
+    if let Ok((k, _)) = RegKey::predef(HKEY_CURRENT_USER).create_subkey(KEY) {
+        let _ = match state {
+            Some(s) => k.set_value("WarpGate", &s),
+            None => k.delete_value("WarpGate"),
+        };
+    }
+}
+
 pub fn ray_hotspot() -> bool {
     RegKey::predef(HKEY_CURRENT_USER).open_subkey(KEY).ok().is_some_and(|k| read(&k, "RayHotspot", false))
 }

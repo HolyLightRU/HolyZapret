@@ -158,6 +158,26 @@ fn fold(mut acc: u32) -> u16 {
     !(acc as u16)
 }
 
+pub fn fix_ip(pkt: &mut [u8]) {
+    let ip_len = (pkt[0] & 0x0F) as usize * 4;
+    pkt[10] = 0;
+    pkt[11] = 0;
+    let c = fold(sum16(&pkt[..ip_len], 0));
+    pkt[10..12].copy_from_slice(&c.to_be_bytes());
+}
+
+pub fn fix_any(pkt: &mut [u8]) {
+    if pkt[9] != 1 {
+        return fix_checksums(pkt);
+    }
+    fix_ip(pkt);
+    let ip_len = (pkt[0] & 0x0F) as usize * 4;
+    pkt[ip_len + 2] = 0;
+    pkt[ip_len + 3] = 0;
+    let c = fold(sum16(&pkt[ip_len..], 0));
+    pkt[ip_len + 2..ip_len + 4].copy_from_slice(&c.to_be_bytes());
+}
+
 pub fn fix_checksums(pkt: &mut [u8]) {
     let v6 = pkt[0] >> 4 == 6;
     let ip_len = if v6 { 40 } else { (pkt[0] & 0x0F) as usize * 4 };

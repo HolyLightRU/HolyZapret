@@ -18,7 +18,8 @@ pub struct PhoneState {
     gw: std::sync::Arc<std::sync::Mutex<Option<crate::core::gateway::Iface>>>,
     gw_at: Option<std::time::Instant>,
     gw_on: Option<bool>,
-    gw_live: Option<(bool, bool, Vec<crate::core::ray::AppActivity>)>,
+    gw_live: Option<(bool, bool, Vec<crate::core::ray::AppActivity>, Option<crate::core::ray::RelayLive>)>,
+    gw_warp: Option<bool>,
     gw_live_at: Option<std::time::Instant>,
     gw_page: bool,
     folds: [bool; 4],
@@ -192,6 +193,8 @@ struct GwView {
     devices: Vec<crate::core::ray::AppActivity>,
     page_addr: Option<String>,
     problem: Option<(String, Option<&'static str>)>,
+    warp: bool,
+    relay: Option<crate::core::ray::RelayLive>,
 }
 
 impl App {
@@ -212,7 +215,7 @@ impl App {
             self.phone.gw_live_at = Some(std::time::Instant::now());
             self.phone.gw_live = self.paths.as_ref().and_then(ray::read_live).map(|(l, age)| {
                 let devices = ray::devices(&l).0;
-                (l.running && age.as_secs() < 10, l.gateway, devices)
+                (l.running && age.as_secs() < 10, l.gateway, devices, l.relay)
             });
             ctx.request_repaint_after(std::time::Duration::from_secs(2));
         }
@@ -226,7 +229,7 @@ impl App {
         }
         let page_addr = if on { control::page_address() } else { None };
         let iface = self.phone.gw.lock().unwrap().clone();
-        let (running, gw_active, devices) = self.phone.gw_live.clone().unwrap_or_default();
+        let (running, gw_active, devices, relay) = self.phone.gw_live.clone().unwrap_or_default();
         let ray_ok = running && gw_active;
         let foreign = self.status.as_ref().and_then(|s| s.foreign_dir().map(|d| d.display().to_string()));
         let installed = self.status.as_ref().is_some_and(|s| s.service != crate::core::service::ServiceState::NotInstalled);
@@ -241,7 +244,69 @@ impl App {
         } else {
             Some(("RayOfLight сейчас не работает: устройства выходят в интернет через компьютер, но без обхода.".into(), None))
         };
-        GwView { on, ray_ok, iface, devices, page_addr, problem }
+        let warp = *self.phone.gw_warp.get_or_insert_with(settings::ray_gateway_warp);
+        GwView { on, ray_ok, iface, devices, page_addr, problem, warp, relay: relay.filter(|_| running) }
+    }
+
+    fn gateway_warp_toggle(&mut self, ctx: &egui::Context, v: bool) {
+        use crate::core::{settings, warpgate};
+        settings::set_ray_gateway_warp(v);
+        self.phone.gw_warp = Some(v);
+        self.phone.gw_live_at = None;
+        warpgate::retry();
+        let installed = self.status.as_ref().is_some_and(|s| s.service != crate::core::service::ServiceState::NotInstalled);
+        if installed && let Some(s) = self.ray_current() {
+            self.spawn(ctx, move |p, tx| super::result_msg(tx, crate::core::service::refresh(p, &s), "Не удалось применить настройку"));
+        }
+    }
+
+    fn gateway_warp_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, view: &GwView) {
+        use crate::core::warpgate::{self, Gate};
+        let mut on = view.warp;
+        let tip = "Всё, что открывает устройство, идёт через Cloudflare WARP на этом компьютере, вместе с игровым трафиком. Пинг в играх может вырасти. Лаунчер сам подключит WARP, а при выключении вернёт его в прежнее состояние. Режим нужен, если обычный обход не помогает";
+        if theme::setting_row(ui, false, "Через WARP", "Для игр на приставке, если обычный обход не помогает", tip, &mut on, !self.busy) {
+            self.gateway_warp_toggle(ctx, on);
+        }
+        if !view.warp || !view.ray_ok {
+            return;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs(1));
+        let gate = warpgate::state();
+        let relay = view.relay.clone().unwrap_or_default();
+        let relay_on = relay.on;
+        match gate {
+            _ if relay.on => {
+                let traffic = format!("↓ {} · ↑ {}", crate::core::tgproxy::control::human(relay.down), crate::core::tgproxy::control::human(relay.up));
+                let text = match relay.devices.len() {
+                    0 => "WARP подключён, жду устройства".to_string(),
+                    n => format!("Устройства идут через WARP · устройств {n} · {traffic}"),
+                };
+                theme::soft_note(ui, GREEN, &text, None);
+            }
+            Gate::On if relay.error.is_some() => {
+                theme::soft_note(ui, YELLOW, &format!("Устройства идут обычным путём: {}", relay.error.unwrap_or_default()), None);
+            }
+            Gate::On | Gate::Connecting | Gate::Idle => {
+                theme::soft_note(ui, Color32::from_gray(190), "Подключаю WARP…", None);
+            }
+            Gate::Missing => {
+                if self.warp.as_ref().is_some_and(|w| w.installed) {
+                    warpgate::retry();
+                }
+                if theme::soft_note(ui, YELLOW, "WARP не установлен", Some(("Установить", true))) {
+                    ctx.open_url(egui::OpenUrl::new_tab(crate::core::warp::DOWNLOAD_URL));
+                }
+            }
+            Gate::Failed(e) => {
+                if theme::soft_note(ui, YELLOW, &e, Some(("Повторить", true))) {
+                    warpgate::retry();
+                }
+            }
+        }
+        if relay_on {
+            ui.label(muted("Интернет самого компьютера тоже идёт через WARP").size(12.5));
+        }
+        ui.add_space(4.0);
     }
 
     fn gateway_toggle(&mut self, ctx: &egui::Context, v: bool) {
@@ -289,7 +354,7 @@ impl App {
                     ui.spacing_mut().item_spacing.y = 0.0;
                     match &view.iface {
                         Some(i) => {
-                            kv(ui, true, "IP-адрес", "тот, что устройство получило само", false);
+                            kv(ui, true, "IP-адрес", "текущий, без изменений", false);
                             if kv(ui, false, "Маска подсети", &gateway::mask(i.prefix), true) {
                                 copy = Some(gateway::mask(i.prefix));
                             }
@@ -318,7 +383,13 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            if view.devices.is_empty() {
+            self.gateway_warp_row(ui, ctx, view);
+            ui.add_space(4.0);
+            if view.relay.as_ref().is_some_and(|r| r.on) {
+                for ip in view.relay.iter().flat_map(|r| &r.devices) {
+                    ui.label(muted(format!("Устройство {ip} · через WARP")).size(12.5));
+                }
+            } else if view.devices.is_empty() {
                 ui.label(muted("Устройств через шлюз пока не видно: они появятся здесь, когда откроют сайт из списков").size(12.5));
             } else {
                 ui.label(muted(format!("Через шлюз · {}", view.devices.len())));
@@ -418,8 +489,9 @@ impl App {
                 ) {
                     act = Some(Act::Toggle(v));
                 }
+                let gw_count = gw.relay.as_ref().filter(|r| r.on).map_or(gw.devices.len(), |r| r.devices.len());
                 let gw_state = match (gw.on, gw.ray_ok) {
-                    (true, true) if !gw.devices.is_empty() => (format!("работает · устройств {}", gw.devices.len()), GREEN),
+                    (true, true) if gw_count > 0 => (format!("работает · устройств {gw_count}"), GREEN),
                     (true, true) => ("работает".to_string(), GREEN),
                     (true, false) => ("без обхода".to_string(), YELLOW),
                     (false, _) => ("выключен".to_string(), Color32::from_gray(170)),

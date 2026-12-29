@@ -80,7 +80,7 @@ fn enable_forwarding(idx: u32) -> Result<(), String> {
 }
 
 fn ensure_forwarding(log: &Log) -> Option<u32> {
-    let Some(idx) = route_interface() else {
+    let Some(idx) = crate::relay::home_index().or_else(route_interface) else {
         log.line("шлюз: не найдена сетевая карта с выходом в интернет");
         return None;
     };

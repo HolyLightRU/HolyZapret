@@ -49,6 +49,7 @@ pub mod volume;
 pub mod vtest;
 pub mod warp;
 pub mod warpauto;
+pub mod warpgate;
 
 use std::os::windows::process::CommandExt;
 use std::process::Command;

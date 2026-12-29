@@ -1,6 +1,6 @@
 use super::paths::Paths;
 use super::service::{self, Dropped};
-use super::{appcheck, autostart, driver, gateway, hotspot, procs, relocate, run_hidden, settings, warpauto};
+use super::{appcheck, autostart, driver, gateway, hotspot, procs, relocate, run_hidden, settings, warpauto, warpgate};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -124,6 +124,7 @@ pub fn run(paths: &Paths, choice: Choice, stage: impl Fn(&str)) -> Result<Done, 
             None => notes.push(Note::left("Нет сети, поэтому пересылка для шлюза не проверена")),
         }
     }
+    warpgate::stop();
     warpauto::on_exit();
     let mut clean = true;
     if autostart::enabled() {

@@ -1,5 +1,5 @@
 use super::paths::Paths;
-use super::{ray, settings, tgwarp, warp};
+use super::{ray, settings, tgwarp, warp, warpgate};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -54,6 +54,9 @@ pub fn owned() -> bool {
 }
 
 fn acquire(log: &dyn Fn(String)) {
+    if warpgate::holds() {
+        return;
+    }
     let state = warp::query();
     let Step::Connect { switch } = plan(&state) else { return };
     if switch {
@@ -71,6 +74,12 @@ fn acquire(log: &dyn Fn(String)) {
         }
         Err(e) => log(format!("WARP для сайтов: WARP не подключился: {e}")),
     }
+}
+
+pub fn hand_over() -> Option<warp::Mode> {
+    let mode = OWNED.lock().ok().and_then(|mut o| o.take());
+    remember(None);
+    mode
 }
 
 pub fn release(log: &dyn Fn(String)) {

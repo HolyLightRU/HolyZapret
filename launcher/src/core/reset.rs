@@ -57,6 +57,7 @@ pub fn run(paths: &Paths) -> anyhow::Result<usize> {
     super::gamefilter::save(paths, &super::gamefilter::GameFilter::default())?;
     super::pickstore::clear();
     forget_learned(paths);
+    super::warpgate::stop();
     clear_registry();
     Ok(cleared)
 }

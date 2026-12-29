@@ -198,6 +198,7 @@ pub fn clear_notice() {
 pub fn exit() -> ! {
     hide_window();
     crate::core::spotcare::before_exit();
+    crate::core::warpgate::on_exit();
     crate::core::warpauto::on_exit();
     crate::core::remote::stop();
     crate::core::stream::stop();

@@ -367,6 +367,7 @@ pub struct Live {
     pub recent: Vec<LiveItem>,
     pub warp: Option<WarpLive>,
     pub hotspot: Option<HotspotLive>,
+    pub relay: Option<RelayLive>,
     pub qwatch: Vec<String>,
 }
 
@@ -386,6 +387,16 @@ impl HotspotLive {
         let net = |ip: &str| ip.parse::<std::net::Ipv4Addr>().ok().map(|v| { let o = v.octets(); [o[0], o[1], o[2]] });
         device == rayoflight::flows::UNKNOWN_GUEST || self.guests.iter().any(|(ip, _)| ip == device) || net(device).is_some_and(|d| net(&self.address) == Some(d))
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RelayLive {
+    pub on: bool,
+    pub error: Option<String>,
+    pub up: u64,
+    pub down: u64,
+    pub failed: u64,
+    pub devices: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -462,6 +473,17 @@ pub fn parse_live(text: &str) -> Option<Live> {
             answered: n(&v["warp"]["answered"]),
         }),
         qwatch: v["qwatch"].as_array().map(|a| a.iter().filter_map(s).collect()).unwrap_or_default(),
+        relay: v["relay"].is_object().then(|| {
+            let r = &v["relay"];
+            RelayLive {
+                on: r["on"].as_bool().unwrap_or(false),
+                error: s(&r["error"]),
+                up: n(&r["up"]),
+                down: n(&r["down"]),
+                failed: n(&r["failed"]),
+                devices: r["devices"].as_array().map(|a| a.iter().filter_map(|d| s(&d["ip"])).collect()).unwrap_or_default(),
+            }
+        }),
         hotspot: v["hotspot"].is_object().then(|| {
             let h = &v["hotspot"];
             let b = |x: &serde_json::Value| x.as_bool().unwrap_or(false);
@@ -623,7 +645,7 @@ pub fn write_config(paths: &Paths, stamp: &str) -> anyhow::Result<()> {
     write_body(paths, &body, stamp)
 }
 
-const NEWER_FLAGS: [(&str, bool); 2] = [("--hotspot", false), ("--video", true)];
+const NEWER_FLAGS: [(&str, bool); 3] = [("--forward-warp", false), ("--hotspot", false), ("--video", true)];
 const BASIC_FLAGS: [&str; 7] = ["--log", "--bin", "--lists", "--live", "--memory", "--app-all", "--app-skip"];
 const BASIC: [&str; 7] = ["--experiment", "adaptive", "--quic", "adaptive", "--own", "http,google,cf,voice,myip-tcp,myip-quic", "--dns"];
 
@@ -729,6 +751,9 @@ fn service_args(paths: &Paths) -> Option<String> {
     }
     if super::settings::ray_gateway() {
         cmd.push_str(" --forward");
+        if super::settings::ray_gateway_warp() {
+            cmd.push_str(" --forward-warp");
+        }
     }
     if super::settings::ray_hotspot() {
         cmd.push_str(" --hotspot");
@@ -826,6 +851,18 @@ pub fn report_lines(paths: &Paths) -> Vec<String> {
             if !games.is_empty() {
                 out.push(format!("Игры (UDP), последние решения ({}):", games.len()));
                 out.extend(games.into_iter().map(|s| format!("  {s}")));
+            }
+            if let Some(r) = &l.relay {
+                out.push(format!(
+                    "Шлюз через WARP: {}, состояние {:?}, устройств {}, отправлено {} КБ, получено {} КБ, не отправлено пакетов {}{}",
+                    if r.on { "работает" } else { "не работает" },
+                    super::warpgate::state(),
+                    r.devices.len(),
+                    r.up / 1024,
+                    r.down / 1024,
+                    r.failed,
+                    r.error.as_ref().map(|e| format!(", ошибка: {e}")).unwrap_or_default()
+                ));
             }
             let gw: Vec<String> = l.recent.iter().rev().filter(device).take(60).map(line).collect();
             if !gw.is_empty() || l.gateway || l.hotspot.is_some() {
@@ -977,7 +1014,7 @@ mod tests {
 
     #[test]
     fn older_engine_gets_only_what_it_knows() {
-        let full = words("--log l --bin b --lists s --experiment adaptive:sni-max --quic general --own http --video ws --forward --hotspot --app-skip a.exe");
+        let full = words("--log l --bin b --lists s --experiment adaptive:sni-max --quic general --own http --video ws --forward --forward-warp --hotspot --app-skip a.exe");
         let all = simpler(&full);
         assert_eq!(all.len(), 3);
         assert_eq!(all[0], full);
@@ -998,7 +1035,7 @@ mod tests {
         let mut full = vec!["--log".to_string(), "нет-такой-папки/l.log".into(), "--bin".into(), bin, "--lists".into(), lists];
         full.extend(words("--experiment adaptive:sni-pool --quic adaptive --own http,google,cf,voice,myip-tcp,myip-quic,game-tcp,game-udp --game-tcp 1024-65535 --game-udp 1024-65535 --live x.json --memory x.tsv --dns --autolist x.txt --forward --warp 40000 --app-all curl.exe"));
         let plain = accepts(&engine, &full);
-        full.extend(words("--video ws --hotspot"));
+        full.extend(words("--video ws --hotspot --forward-warp"));
         let all = simpler(&full);
         println!("без новых параметров: {plain}; по порядку: {:?}", all.iter().map(|a| accepts(&engine, a)).collect::<Vec<_>>());
         let odd = simpler(&words(&full.join(" ").replace("adaptive:sni-pool", "adaptive:нет-такого")));
@@ -1015,6 +1052,15 @@ mod tests {
         let rows = qwatch_lines(&l.qwatch);
         assert!(!l.running && rows.len() == 2 && rows[1].starts_with("  наблюдение за видео YouTube: QUIC — соединений 1 "), "{rows:?}");
         assert!(qwatch_lines(&parse_live(r#"{"running":true,"recent":[]}"#).unwrap().qwatch).is_empty());
+    }
+
+    #[test]
+    fn relay_through_warp_is_read_from_the_engine() {
+        let base = rayoflight::run::live_json(&Default::default(), 0, &Default::default(), true, "adaptive", true);
+        let relay = "\"relay\":{\"on\":true,\"error\":null,\"up\":10,\"down\":20,\"failed\":1,\"devices\":[{\"ip\":\"192.168.1.50\",\"ago\":3}]},";
+        let live = parse_live(&rayoflight::activity::with_extra(&base, relay)).unwrap();
+        assert_eq!(live.relay, Some(RelayLive { on: true, error: None, up: 10, down: 20, failed: 1, devices: vec!["192.168.1.50".into()] }));
+        assert_eq!(parse_live(&base).unwrap().relay, None);
     }
 
     #[test]

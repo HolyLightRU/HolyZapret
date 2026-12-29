@@ -90,7 +90,7 @@ pub fn proxy_up() -> bool {
 }
 
 pub fn via() -> Option<SocketAddr> {
-    enabled().then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.load(Ordering::Relaxed))))
+    (enabled() && !super::warpgate::holds()).then(|| SocketAddr::from((Ipv4Addr::LOCALHOST, PORT.load(Ordering::Relaxed))))
 }
 
 fn refused(what: &str) -> io::Error {

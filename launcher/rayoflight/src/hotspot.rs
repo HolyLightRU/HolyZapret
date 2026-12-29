@@ -635,7 +635,7 @@ mod tests {
     }
 
     fn adapter(name: &str, about: &str, ips: &[(&str, u8)]) -> Adapter {
-        Adapter { name: name.into(), about: about.into(), ips: ips.iter().map(|(a, p)| (a.parse().unwrap(), *p)).collect() }
+        Adapter { name: name.into(), about: about.into(), ips: ips.iter().map(|(a, p)| (a.parse().unwrap(), *p)).collect(), ..Default::default() }
     }
 
     fn patched(raw: &[u8], src: (&str, u16), dst: (&str, u16)) -> Vec<u8> {
